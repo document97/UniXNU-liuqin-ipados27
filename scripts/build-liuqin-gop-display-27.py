@@ -563,8 +563,8 @@ extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_su
 extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) {return nullptr;}
-extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" __attribute__((weak, visibility("hidden"))) IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) {return sheng_backlight_set_level(level_q16);}
 extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
 extern "C" __attribute__((weak, visibility("hidden"))) bool sheng_display_standby_mmio_ready(void) {return true;}
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) {return 0;}

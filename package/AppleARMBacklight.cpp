@@ -70,6 +70,7 @@ volatile uint32_t gIrqStatus[2];
 IOInterruptEventSource *volatile gInbox;
 // The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
 volatile uint64_t gRequest;
+IOTimerEventSource *volatile gRequestTimer;
 // 1 while the keyboard cover's lid is closed (sheng_backlight_lid): the level written to the panel is none (LidClamshell.h).
 volatile uint32_t gLidClosed;
 // 1 while GopFramebuffer reports the display blanked/powered off (sheng_display_standby_notify).
@@ -131,7 +132,8 @@ void seIrq(void *context) {
 }
 }  // namespace
 
-extern "C" volatile uint32_t native_legacy_panel_off = 0;
+// Strongly defined by GopFramebuffer (NativeLegacyDisplay.cpp in 9c23b508+).
+extern "C" volatile uint32_t native_legacy_panel_off;
 
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
@@ -594,6 +596,7 @@ public:
         if (!loop || !fade || !tick || !attachTimer || !inbox || !request || !lid || !wake) return false;
         if (loop->addEventSource(fade) || loop->addEventSource(tick) || loop->addEventSource(attachTimer) || loop->addEventSource(inbox) ||
             loop->addEventSource(request) || loop->addEventSource(lid) || loop->addEventSource(wake)) return false;
+        gRequestTimer = request;
         gLidTimer = lid;
         gWakeTimer = wake;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -677,6 +680,23 @@ OSDefineDefaultStructors(ShengBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(ShengBacklight, IOService)
 #endif
+
+// Called by GopFramebuffer (NativeLegacyDisplay.cpp setProperties) when IOMFBBrightnessLevel (signed 16.16 [0..0x10000]) is set.
+extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) {
+    uint32_t goal = 0;
+    if (level_q16 > 0) {
+        const uint64_t clamped = (uint32_t)level_q16 > 0x10000u ? 0x10000u : (uint32_t)level_q16;
+        const uint64_t scaled = (clamped * kMaxLevel + 0x8000u) >> 16;
+        goal = scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
+    }
+    bump(1);
+    native_backlight_request[0] = (int32_t)goal;
+    native_backlight_request[1] = 0;
+    __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16, __ATOMIC_RELEASE);
+    if (IOTimerEventSource *timer = __atomic_load_n(&gRequestTimer, __ATOMIC_ACQUIRE))
+        timer->setTimeoutUS(1);
+    return kIOReturnSuccess;
+}
 
 // The keyboard cover's lid (KeyboardProbe.cpp publishLid, macOS): closed, the panel goes dark; open, it shows the level asked for again.
 // Called from the keyboard thread; the work loop applies it (a timer carries it, as setProperties does a brightness), so this never waits.
