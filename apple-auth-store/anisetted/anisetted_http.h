@@ -711,7 +711,9 @@ rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_
 
 /*
  * Read auth_native_mode.txt with C1 security invariants:
- * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (caller still gates on anisette_url active).
+ * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_OFF (native POST /auth/v1/native
+ *   hits real MZAuth l7services directly with live unixnu-sapd SAP v200 signature,
+ *   avoiding Apple's daiquiri-amp-commerce-sketchy HTTP 429 WAF on /auth/v1/native/fast).
  * - Symlink (ELOOP), non-root, group/world-writable, FIFO, directory, oversized (>64 B), or I/O error
  *   -> fail-closed RW_AUTH_NATIVE_OFF.
  */
@@ -728,7 +730,7 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) {
-		return (errno == ENOENT) ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
+		return RW_AUTH_NATIVE_OFF;
 	}
 	if (fstat(fd, &st) != 0 ||
 	    !rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {

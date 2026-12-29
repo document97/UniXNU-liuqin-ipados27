@@ -1994,7 +1994,7 @@ static bool try_upstream_nac_relay_sign(const uint8_t *data, size_t len, std::ve
         return false;
     }
     if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    struct timeval tv_snd = { 4, 0 }, tv_rcv = { 10, 0 };
+    struct timeval tv_snd = { 4, 0 }, tv_rcv = { 20, 0 };
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
 
@@ -2061,6 +2061,126 @@ static bool try_upstream_nac_relay_sign(const uint8_t *data, size_t len, std::ve
     return true;
 }
 
+// ============================================================================
+// Ephemeral USB Pull-Queue NAC Bridge (GET /nac-poll + POST /nac-reply)
+// ============================================================================
+// Allows a host helper connected strictly over USB usbmux (127.0.0.1:8099) to
+// serve one-time real macOS AAAbsintheSigner signatures for initial System
+// iCloud /setup/signin/v2/login with zero Wi-Fi/NAT config and zero root shell.
+// Inactive (0ms overhead) whenever no helper is actively polling /nac-poll.
+struct UsbNacBridge {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv_req = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t cv_rep = PTHREAD_COND_INITIALIZER;
+    int pollers = 0;
+    uint64_t next_id = 1;
+    bool req_pending = false;
+    bool req_dispatched = false;
+    bool rep_ready = false;
+    uint64_t cur_id = 0;
+    std::vector<uint8_t> req_body;
+    std::vector<uint8_t> rep_sig;
+    uint64_t usb_signed = 0;
+
+    bool try_sign(const uint8_t *data, size_t len, std::vector<uint8_t> &sig_out) {
+        if (!data || len == 0 || len > (1024u * 1024u)) return false;
+        pthread_mutex_lock(&mu);
+        if (pollers <= 0) {
+            pthread_mutex_unlock(&mu);
+            return false;
+        }
+        // Wait briefly if another sign request is already in flight
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 40;
+        while (req_pending && (pollers > 0 || req_dispatched)) {
+            if (pthread_cond_timedwait(&cv_rep, &mu, &dl) == ETIMEDOUT) {
+                pthread_mutex_unlock(&mu);
+                return false;
+            }
+        }
+        if (pollers <= 0) {
+            pthread_mutex_unlock(&mu);
+            return false;
+        }
+        uint64_t my_id = next_id++;
+        cur_id = my_id;
+        req_body.assign(data, data + len);
+        rep_sig.clear();
+        rep_ready = false;
+        req_dispatched = false;
+        req_pending = true;
+        pthread_cond_broadcast(&cv_req);
+
+        while (req_pending && !rep_ready && cur_id == my_id && (pollers > 0 || req_dispatched)) {
+            if (pthread_cond_timedwait(&cv_rep, &mu, &dl) == ETIMEDOUT) break;
+        }
+        bool ok = (cur_id == my_id && rep_ready && !rep_sig.empty());
+        if (ok) {
+            sig_out = rep_sig;
+            usb_signed++;
+        }
+        if (cur_id == my_id) {
+            req_pending = false;
+            req_dispatched = false;
+            rep_ready = false;
+            req_body.clear();
+            rep_sig.clear();
+            pthread_cond_broadcast(&cv_rep);
+        }
+        uint64_t cnt = usb_signed;
+        pthread_mutex_unlock(&mu);
+        if (ok) {
+            os_log_error(g_log, "fuxi-sapd[usb-nac]: signed #%llu (%zu B -> %zu B, type=0x%02x)",
+                         (unsigned long long)cnt, len, sig_out.size(), (unsigned)sig_out[0]);
+        }
+        return ok;
+    }
+
+    bool poll_next(uint64_t &id_out, std::vector<uint8_t> &body_out) {
+        pthread_mutex_lock(&mu);
+        pollers++;
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 25;
+        while ((!req_pending || req_dispatched) && !g_stop) {
+            if (pthread_cond_timedwait(&cv_req, &mu, &dl) == ETIMEDOUT) break;
+        }
+        bool got = req_pending && !req_dispatched && !rep_ready && !req_body.empty();
+        if (got) {
+            req_dispatched = true;
+            id_out = cur_id;
+            body_out = req_body;
+        }
+        pollers--;
+        if (!got && pollers <= 0 && !req_dispatched) pthread_cond_broadcast(&cv_rep);
+        pthread_mutex_unlock(&mu);
+        return got;
+    }
+
+    bool submit_reply(uint64_t id, const uint8_t *sig, size_t sig_len) {
+        if (!sig || sig_len == 0 || sig_len > 16384u) return false;
+        pthread_mutex_lock(&mu);
+        bool ok = (req_pending && cur_id == id && !rep_ready);
+        if (ok) {
+            rep_sig.assign(sig, sig + sig_len);
+            rep_ready = true;
+            pthread_cond_broadcast(&cv_rep);
+        }
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    void snapshot(int &pollers_out, uint64_t &signed_out) {
+        pthread_mutex_lock(&mu);
+        pollers_out = pollers;
+        signed_out = usb_signed;
+        pthread_mutex_unlock(&mu);
+    }
+};
+
+static UsbNacBridge g_usb_nac;
+
 static std::string build_unified_health_json() {
     bool sap_avail = false, sap_loaded = false, sap_ready = false;
     uint64_t sap_signed = 0, sap_hs = 0;
@@ -2073,14 +2193,18 @@ static std::string build_unified_health_json() {
     SapdNacRelayConf rconf;
     sapd_read_nac_relay_conf(&rconf);
     uint64_t relay_signed = __atomic_load_n(&g_sapd_nac_relay_signed, __ATOMIC_RELAXED);
+    int usb_pollers = 0;
+    uint64_t usb_signed = 0;
+    g_usb_nac.snapshot(usb_pollers, usb_signed);
 
-    char buf[640];
+    char buf[704];
     snprintf(buf, sizeof(buf),
              "{\"ok\":true,\"sap_available\":%s,\"engine_loaded\":%s,\"sap_ready\":%s,"
              "\"signed\":%llu,\"handshakes\":%llu,"
              "\"nac_available\":%s,\"nac_engine_loaded\":%s,\"nac_ready\":%s,"
              "\"nac_signed\":%llu,\"nac_handshakes\":%llu,"
-             "\"nac_relay_configured\":%s,\"nac_relay_signed\":%llu}",
+             "\"nac_relay_configured\":%s,\"nac_relay_signed\":%llu,"
+             "\"usb_nac_pollers\":%d,\"usb_nac_signed\":%llu}",
              sap_avail ? "true" : "false",
              sap_loaded ? "true" : "false",
              sap_ready ? "true" : "false",
@@ -2092,7 +2216,9 @@ static std::string build_unified_health_json() {
              (unsigned long long)nac_signed,
              (unsigned long long)nac_hs,
              rconf.enabled ? "true" : "false",
-             (unsigned long long)relay_signed);
+             (unsigned long long)relay_signed,
+             usb_pollers,
+             (unsigned long long)usb_signed);
     return std::string(buf);
 }
 
@@ -2231,6 +2357,63 @@ static void handle_client(int cfd) {
             return;
         }
 
+        if (fuxi_ani_path_is_endpoint(path.c_str(), "/nac-poll")) {
+            struct timeval ltv = {50, 0};
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
+            uint64_t req_id = 0;
+            std::vector<uint8_t> req_body;
+            if (g_usb_nac.poll_next(req_id, req_body)) {
+                NSData *bd = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+                NSString *b64 = [bd base64EncodedStringWithOptions:0];
+                NSDictionary *obj = @{ @"id": @(req_id), @"body": b64 ?: @"" };
+                NSData *j = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+                if (j && j.length > 0) {
+                    send_http_response(cfd, 200, "OK", "application/json", j.bytes, j.length);
+                } else {
+                    const char *m = "{\"error\":\"encode\"}";
+                    send_http_response(cfd, 500, "Error", "application/json", m, strlen(m));
+                }
+            } else {
+                const char *m = "{\"idle\":true}";
+                send_http_response(cfd, 204, "No Content", "application/json", "", 0);
+                (void)m;
+            }
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path.c_str(), "/nac-reply")) {
+            if (method != "POST") {
+                const char *m = "{\"error\":\"method_not_allowed\"}";
+                send_http_response(cfd, 405, "Method Not Allowed", "application/json", m, strlen(m));
+                close(cfd);
+                return;
+            }
+            NSData *bd = [NSData dataWithBytes:body.data() length:body.size()];
+            id parsed = bd.length ? [NSJSONSerialization JSONObjectWithData:bd options:0 error:nil] : nil;
+            bool ok = false;
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                id idObj = ((NSDictionary *)parsed)[@"id"];
+                id sigObj = ((NSDictionary *)parsed)[@"signature"];
+                if ([idObj isKindOfClass:[NSNumber class]] && [sigObj isKindOfClass:[NSString class]]) {
+                    NSData *sig = [[NSData alloc] initWithBase64EncodedString:(NSString *)sigObj options:0];
+                    if (sig && sig.length > 0 && sig.length <= 16384u) {
+                        ok = g_usb_nac.submit_reply([(NSNumber *)idObj unsignedLongLongValue],
+                                                    (const uint8_t *)sig.bytes, sig.length);
+                    }
+                }
+            }
+            if (ok) {
+                const char *m = "{\"ok\":true}";
+                send_http_response(cfd, 200, "OK", "application/json", m, strlen(m));
+            } else {
+                const char *m = "{\"ok\":false}";
+                send_http_response(cfd, 400, "Bad Request", "application/json", m, strlen(m));
+            }
+            close(cfd);
+            return;
+        }
+
         if (fuxi_ani_path_is_endpoint(path.c_str(), "/absinthe-sign") ||
             fuxi_ani_path_is_endpoint(path.c_str(), "/absinthe")) {
             if (method != "POST") {
@@ -2239,8 +2422,11 @@ static void handle_client(int cfd) {
                 close(cfd);
                 return;
             }
+            struct timeval ltv = {50, 0};
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
             std::vector<uint8_t> sig;
-            if ((try_upstream_nac_relay_sign(body.data(), body.size(), sig) ||
+            if ((g_usb_nac.try_sign(body.data(), body.size(), sig) ||
+                 try_upstream_nac_relay_sign(body.data(), body.size(), sig) ||
                  g_nac.sign_bytes(body.data(), body.size(), sig)) && !sig.empty()) {
                 send_http_response(cfd, 200, "OK", "application/octet-stream", sig.data(), sig.size());
             } else {

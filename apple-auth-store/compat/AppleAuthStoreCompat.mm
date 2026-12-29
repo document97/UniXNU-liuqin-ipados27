@@ -6182,54 +6182,19 @@ hook_mreq_setURL(id self, SEL _cmd, NSURL *url)
 static NSString *rw_anisette_configured_url(void);
 
 /*
- * accountsd MZAuth legacy SAP v200 compatibility rewrite:
- * Strictly scoped to g_is_accountsd + active anisette_url + POST https://auth.itunes.apple.com/auth/v1/native.
- * Preserves all AMSURLRequestEncoder headers (X-Apple-AMD*, X-Apple-ActionSignature, X-Apple-GS-Token,
- * x-apple-age-area-compliance-id), cookies, and HTTP body verbatim on a mutableCopy.
+ * accountsd MZAuth request handling (Wave 19):
+ * Default mode is RW_AUTH_NATIVE_OFF: pass POST https://auth.itunes.apple.com/auth/v1/native
+ * unmodified with native iPadOS User-Agent and live unixnu-sapd SAP v200 signature.
+ * Apple routed /auth/v1/native/fast to daiquiri-amp-commerce-sketchy (HTTP 429) and
+ * returns HTTP 301 for iTunes/12.13 UA on /auth/v1/native; native /auth/v1/native hits
+ * real MZAuth (l7services) directly with zero 429. Explicit /private/var/db/unixnu-auth/auth_native_mode.txt
+ * override remains respected.
  */
 static volatile int g_auth_native_log_cnt = 0;
-static volatile int64_t g_auth_native_fast_429_until_ms = 0LL;
-
-static bool
-rw_is_http_429_result_or_error(id result, id error)
-{
-	if (result != nil) {
-		if ([result isKindOfClass:[NSHTTPURLResponse class]] &&
-		    [(NSHTTPURLResponse *)result statusCode] == 429) {
-			return true;
-		}
-		if ([result respondsToSelector:@selector(response)]) {
-			id r = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
-			if ([r isKindOfClass:[NSHTTPURLResponse class]] &&
-			    [(NSHTTPURLResponse *)r statusCode] == 429) {
-				return true;
-			}
-		}
-	}
-	if ([error isKindOfClass:[NSError class]]) {
-		NSError *nerr = (NSError *)error;
-		if (nerr.code == 429) {
-			return true;
-		}
-		id scObj = nerr.userInfo[@"AMSStatusCode"];
-		if ([scObj isKindOfClass:[NSNumber class]] && [(NSNumber *)scObj integerValue] == 429) {
-			return true;
-		}
-		NSString *desc = nerr.description;
-		if (desc != nil && ([desc containsString:@"Status Code: 429"] ||
-		    [desc containsString:@"statusCode: 429"] || [desc containsString:@"status=429"])) {
-			return true;
-		}
-	}
-	return false;
-}
 
 static id
-rw_rewrite_accountsd_auth_request_ex(id req, bool *didRewriteFastOut)
+rw_rewrite_accountsd_auth_request(id req)
 {
-	if (didRewriteFastOut != NULL) {
-		*didRewriteFastOut = false;
-	}
 	if (!g_is_accountsd || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
 		return req;
 	}
@@ -6253,12 +6218,6 @@ rw_rewrite_accountsd_auth_request_ex(id req, bool *didRewriteFastOut)
 	rw_auth_native_mode_t effMode = rw_auth_native_should_rewrite(
 	    g_is_accountsd, true, rawMode, method.UTF8String, host.UTF8String, path.UTF8String);
 	if (effMode == RW_AUTH_NATIVE_FAST) {
-		int64_t cooldownUntil = __atomic_load_n(&g_auth_native_fast_429_until_ms, __ATOMIC_ACQUIRE);
-		if (cooldownUntil > 0LL && rw_monotonic_ms() < cooldownUntil) {
-			effMode = RW_AUTH_NATIVE_ITUNES_UA;
-		}
-	}
-	if (effMode == RW_AUTH_NATIVE_FAST) {
 		NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
 		if (comps == nil) {
 			return req;
@@ -6273,9 +6232,6 @@ rw_rewrite_accountsd_auth_request_ex(id req, bool *didRewriteFastOut)
 			return req;
 		}
 		mreq.URL = newURL;
-		if (didRewriteFastOut != NULL) {
-			*didRewriteFastOut = true;
-		}
 		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
 		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("unixnu_auth[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
@@ -6288,19 +6244,17 @@ rw_rewrite_accountsd_auth_request_ex(id req, bool *didRewriteFastOut)
 			return req;
 		}
 		[mreq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR forHTTPHeaderField:@"User-Agent"];
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 8 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("unixnu_auth[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13\n");
 		}
 		return mreq;
 	}
+	if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
+	    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+		rw_log("unixnu_auth[accountsd]: auth_native mode=direct path=/auth/v1/native (native UA + sapd)\n");
+	}
 	return req;
-}
-
-static id
-rw_rewrite_accountsd_auth_request(id req)
-{
-	return rw_rewrite_accountsd_auth_request_ex(req, NULL);
 }
 
 static void rw_dd_capture_request_headers(id req);
@@ -6313,51 +6267,11 @@ static __thread int t_in_ams_sess_create = 0;
 static void
 rw_prepare_ams_sess_args(id sess, id req, id h2, id __autoreleasing *effReqOut, id __autoreleasing *effH2Out)
 {
+	(void)sess;
 	*effReqOut = req;
 	*effH2Out = h2;
 	if (g_is_accountsd) {
-		bool didFast = false;
-		*effReqOut = rw_rewrite_accountsd_auth_request_ex(req, &didFast);
-		if (didFast && h2 != nil && [req isKindOfClass:[NSURLRequest class]]) {
-			NSURLRequest *origReqCopy = [(NSURLRequest *)req copy];
-			void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
-			__weak id weakSess = sess;
-			void (^wrappedFast)(id, id) = ^(id result, id error) {
-				if (rw_is_http_429_result_or_error(result, error)) {
-					__atomic_store_n(&g_auth_native_fast_429_until_ms,
-					    rw_monotonic_ms() + 300000LL, __ATOMIC_RELEASE);
-					id strongSess = weakSess;
-					NSMutableURLRequest *retryReq = [origReqCopy mutableCopy];
-					SEL dtpSel = sel_registerName("dataTaskPromiseWithRequest:");
-					SEL finSel = sel_registerName("addFinishBlock:");
-					if (strongSess != nil && retryReq != nil &&
-					    [strongSess respondsToSelector:dtpSel]) {
-						[retryReq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR
-						    forHTTPHeaderField:@"User-Agent"];
-						t_in_ams_sess_create++;
-						id prom = ((id (*)(id, SEL, id))objc_msgSend)(
-						    strongSess, dtpSel, retryReq);
-						t_in_ams_sess_create--;
-						if (prom != nil && [prom respondsToSelector:finSel]) {
-							rw_log("unixnu_auth[accountsd]: /auth/v1/native/fast HTTP 429 -> instant retry via /auth/v1/native (itunes-ua, 300s cooldown)\n");
-							void (^finBlk)(id, id) = ^(id retryRes, id retryErr) {
-								if (retryRes != nil && retryErr == nil) {
-									origDone(retryRes, nil);
-								} else {
-									origDone(retryRes != nil ? retryRes : result,
-									    retryErr != nil ? retryErr : error);
-								}
-							};
-							((void (*)(id, SEL, id))objc_msgSend)(prom, finSel, finBlk);
-							return;
-						}
-					}
-					rw_log("unixnu_auth[accountsd]: /auth/v1/native/fast HTTP 429 -> 300s itunes-ua cooldown armed\n");
-				}
-				origDone(result, error);
-			};
-			*effH2Out = wrappedFast;
-		}
+		*effReqOut = rw_rewrite_accountsd_auth_request(req);
 		return;
 	}
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
@@ -10656,7 +10570,7 @@ unixnu_sapd_absinthe_sign(NSData *body)
 	int conn_err = 0;
 	NSData *resp = rw_loopback_http_request(8099u, "/absinthe-sign", @"POST",
 	    @{ @"Content-Type": @"application/octet-stream" }, payload,
-	    250, 25000, 65536u, &status, &conn_err);
+	    250, 45000, 65536u, &status, &conn_err);
 	if (status == 200 && resp != nil && resp.length > 0u && resp.length <= 16384u) {
 		rw_cb_ok(&g_sapd_nac_cb_mu, &g_sapd_nac_cb);
 		__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
