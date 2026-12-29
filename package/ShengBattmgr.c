@@ -10,8 +10,9 @@
  * USB: online 0, voltage 1 (uV), current 3 (uA), current max 4, input current limit 5,
  * type 6, adapter type 7.
  * Board (OP_BOARD_GET 0x50, liuqin-t-oss qti_battery_charger.c): authentic 0x03,
- * real_type 0x06, pd_verified 0x13, input_suspend 0x25, power_max 0x2c, gauge1 0x8a/0x8b.
- * Dual-pack fields (gauge2 0xa6/0xa7, slave_authentic 0xa5) are skipped for single-cell liuqin. */
+ * real_type 0x06, pd_verified 0x13, input_suspend 0x25, power_max 0x2c,
+ * fg1 rm/fcc 0x78/0x79, slave_authentic 0x8b, fg2 rm/fcc 0x98/0x99.
+ * liuqin (M81_8600mah) uses dual parallel BQ27Z561 fuel gauges (BattMngrTech_Dual_BQG_R1). */
 static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmStatus] = {SHENG_BATTMGR_OP_BATTERY_GET, 0, 0},
     [BmPresent] = {SHENG_BATTMGR_OP_BATTERY_GET, 2, 0},
@@ -26,10 +27,10 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmUsbCurrent] = {SHENG_BATTMGR_OP_USB_GET, 3, 0},
     [BmTimeToEmpty] = {SHENG_BATTMGR_OP_BATTERY_GET, 21, 0},
     [BmTimeToFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 20, 0},
-    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
-    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8b, 0},
-    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
-    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_FG1_RM, 0},
+    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_FG1_FCC, 0},
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_FG2_RM, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_FG2_FCC, 0},
     [BmFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 18, 1},
     [BmDesign] = {SHENG_BATTMGR_OP_BATTERY_GET, 17, 1},
     [BmCycles] = {SHENG_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -43,7 +44,7 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x2c, 0},
     [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x13, 0},
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
-    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_SLAVE_AUTHENTIC, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x25, 0},
     [BmThermalLevelMax] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX, 1},
 };
@@ -184,12 +185,7 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
 
 static void skip_to_wanted(ShengBattmgr *b)
 {
-    /* Skip non-existent dual-pack slave fields on single-cell liuqin. */
-    while (b->cursor < BmFields &&
-           (b->cursor == BmGauge2Remaining ||
-            b->cursor == BmGauge2Full ||
-            b->cursor == BmSlaveAuthentic ||
-            (kFields[b->cursor].slow && !b->slow_due))) {
+    while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) {
         b->cursor++;
     }
 }
@@ -332,7 +328,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
 {
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
     if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;}
-    if (b->thermal_remove_in_flight >= 0) {b->thermal_remove_in_flight = -1; b->timeouts++; return;}
+    if (b->thermal_remove_in_flight >= 0) {b->thermal_remove_in_flight = -1; b->thermal_remove_result = -60; b->timeouts++; return;}
     if (b->blank_in_flight >= 0) {b->blank_in_flight = -1; b->blank_result = -60; b->timeouts++; return;}
     if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -60; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
@@ -392,7 +388,8 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
             return BmAnswer;
         }
         if (prop == SHENG_BATTMGR_XM_PROP_THERMAL_REMOVE && b->thermal_remove_in_flight >= 0) {
-            if (!res) b->thermal_remove_acked = b->thermal_remove_in_flight;
+            b->thermal_remove_result = res;
+            if (!res) {b->thermal_remove_acked = b->thermal_remove_in_flight; b->thermal_remove_sets++;}
             else b->errors++;
             b->thermal_remove_in_flight = -1;
             return BmAnswer;
@@ -466,9 +463,10 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
-    int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
+    int percent = HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100
+                                  : (full > 0 ? (int)((remaining * 100 + full / 2) / full) : 0);
     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-    s->charge_known = full > 0 || HAS(BmCapacity);
+    s->charge_known = HAS(BmCapacity) || full > 0;
     s->charging = s->external && status == 1;
     s->fully_charged = s->external && status == 4;
     s->critical = s->present && !s->external && s->percent <= 2;

@@ -26,8 +26,13 @@ extern "C" {
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL 10u      /* BATT_CHG_CTRL_LIM (SET: 0..15 index; GET on SM8475: uA) */
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX 11u  /* BATT_CHG_CTRL_LIM_MAX */
 #define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u     /* BATT_CONSTANT_CURRENT (uA) */
-#define SHENG_BATTMGR_XM_PROP_THERMAL_REMOVE 0x52u /* XM_PROP_THERMAL_REMOVE (82, liuqin-t-oss: XM_PROP_WLS_END=80) */
-#define SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE 0x56u /* XM_PROP_FB_BLANK_STATE (86, liuqin-t-oss: 1=blank, 0=unblank) */
+#define SHENG_BATTMGR_XM_PROP_THERMAL_REMOVE 0x53u /* XM_PROP_THERMAL_REMOVE (83, liuqin-t-oss: 80=WLS_END, 81=SHUTDOWN_DELAY, 82=FAKE_TEMP, 83=THERMAL_REMOVE) */
+#define SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE 0x57u /* XM_PROP_FB_BLANK_STATE (87, liuqin-t-oss: 86=THERMAL_TEMP, 87=FB_BLANK_STATE; 1=blank, 0=unblank) */
+#define SHENG_BATTMGR_XM_PROP_FG1_RM 0x78u         /* XM_PROP_FG1_RM (120, liuqin-t-oss dual BQ27Z561 master remaining mAh) */
+#define SHENG_BATTMGR_XM_PROP_FG1_FCC 0x79u        /* XM_PROP_FG1_FCC (121, liuqin-t-oss dual BQ27Z561 master full mAh) */
+#define SHENG_BATTMGR_XM_PROP_SLAVE_AUTHENTIC 0x8bu /* XM_PROP_SLAVE_AUTHENTIC (139, liuqin-t-oss dual BQ27Z561 slave auth) */
+#define SHENG_BATTMGR_XM_PROP_FG2_RM 0x98u         /* XM_PROP_FG2_RM (152, liuqin-t-oss dual BQ27Z561 slave remaining mAh) */
+#define SHENG_BATTMGR_XM_PROP_FG2_FCC 0x99u        /* XM_PROP_FG2_FCC (153, liuqin-t-oss dual BQ27Z561 slave full mAh) */
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
 #define SHENG_BATTMGR_FCC_MIN_UA 300000u
@@ -73,6 +78,8 @@ typedef struct {
     int32_t thermal_result;
     int8_t thermal_remove_wanted, thermal_remove_acked, thermal_remove_in_flight;
     uint8_t thermal_remove_tries;
+    uint32_t thermal_remove_sets;
+    int32_t thermal_remove_result;
     int8_t blank_wanted, blank_acked, blank_in_flight; /* -1 unknown, 0 unblanked, 1 blanked */
     uint8_t blank_tries;
     uint32_t blank_sets;

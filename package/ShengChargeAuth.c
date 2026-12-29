@@ -128,7 +128,7 @@ void sheng_charge_hmac_sha256(const uint8_t *key, uint32_t key_len,
 
 /* ---- Xiaomi PMIC GLINK MiPPS Fast-Charge Authentication ---- */
 /* Property IDs verified against official liuqin-t-oss qti_battery_charger.c (SM8475). */
-enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3,
+enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0x8b,
       VdmCmdBase = 0x07, VdmDigestProp = 0x0c, VdmVerifiedProp = 0x0d,
       VdmCompProp = 0x0e, VdmReverseProp = 0x0f,
       AdapterIdProp = 0x11, AdapterSvidProp = 0x12, PdVerified = 0x13,
@@ -227,12 +227,30 @@ static void retry_mipps_or_diag(ShengChargeAuth *a, int result, uint64_t now) {
     }
     diagnostics(a, result);
 }
-/* liuqin is single-cell (8600 mAh / 67W): authenticate pack 0 only and proceed directly to PD/MiPPS. */
+/* liuqin (M81_8600mah) uses dual parallel BQ27Z561 fuel gauges (BattMngrTech_Dual_BQG_R1):
+ * authenticate BOTH master (FG0, 0x03) and slave (FG1, 0x8b) so ADSP lifts its 2000 mA
+ * unauthenticated-battery FCC cap before 67W MiPPS charge-pump entry. */
 static void gauge_done(ShengChargeAuth *a, uint64_t now) {
     a->tries = 0;
+    if (!a->slave) {
+        a->slave = 1;
+        a->state = ChargeGaugeCheck;
+        a->due_ms = now + FgPostSettleMs;
+        return;
+    }
     a->slave = 0;
-    if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && !a->fg1_late_due_ms) {
+    if (((a->fg1_failed && !(a->gauge_verified & 1u)) ||
+         (a->fg2_failed && !(a->gauge_verified & 2u))) &&
+        !a->fg1_late_done && !a->fg1_late_due_ms) {
         a->fg1_late_due_ms = now + Fg1LateRetryDelayMs;
+    }
+    if (!a->pd_online) {
+        /* Non-PD attachment (PC USB / DCP / QC): both fuel gauges are authenticated;
+         * stop cleanly here without touching UCSI or VDM. */
+        a->state = ChargeDone;
+        a->result = 0;
+        a->due_ms = now + 30000;
+        return;
     }
     a->state = ChargeCheckPdVerified;
     a->due_ms = now + FgPostSettleMs;
@@ -243,8 +261,9 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
         if (a->tries < 10) {
             a->retries++; a->state = ChargeGaugeChallenge; a->due_ms = now + FgRetryMs; return;
         }
-        /* Record FG1 failure and continue to MiPPS; schedule one late FG1 retry. */
-        a->fg1_failed = 1;
+        /* Record FG failure and continue to slave FG / MiPPS; schedule one late FG retry. */
+        if (!a->slave) a->fg1_failed = 1;
+        else a->fg2_failed = 1;
         gauge_done(a, now);
         return;
     }
@@ -290,25 +309,49 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
 }
 void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uint64_t now) {
     const int pd = usb_type == 6 || usb_type == 7 || usb_type == 8;
-    if (!online || (!pd && a->online)) {
+    if (!online) {
+        if (a->online) sheng_charge_auth_reconnect(a, now);
+        return;
+    }
+    if (!a->enabled) return;
+    if (!a->online) {
+        /* Authenticate both fuel gauges immediately on any external attach (including PC USB)
+         * so ADSP lifts the 2000 mA unauthenticated-battery cap right after boot; only run
+         * UCSI/VDM MiPPS adapter auth when pd == 1. */
+        a->online = 1; a->pd_online = pd ? 1u : 0u; a->slave = 0;
+        a->generation++; a->state = ChargeGaugeCheck; a->due_ms = now;
+        return;
+    }
+    if (pd && !a->pd_online) {
+        a->pd_online = 1u;
+        if (a->state == ChargeDone || a->state == ChargeFailed) {
+            a->tries = 0; a->result = 0;
+            if ((a->gauge_verified & 3u) != 3u) {
+                a->slave = (a->gauge_verified & 1u) ? 1u : 0u;
+                a->state = ChargeGaugeCheck;
+            } else {
+                a->state = ChargeCheckPdVerified;
+            }
+            a->due_ms = now;
+        }
+        return;
+    }
+    if (!pd && a->pd_online) {
         sheng_charge_auth_reconnect(a, now);
         return;
     }
-    if (!a->enabled || !pd) return;
-    if (!a->online) {
-        a->online = 1; a->slave = 0; a->generation++; a->state = ChargeGaugeCheck; a->due_ms = now;
-    } else if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
-               a->fg1_late_due_ms > now) {
-        /* SharkyWoA: allow immediate late FG1 retry upon charger attach. */
+    if ((a->fg1_failed || a->fg2_failed) && (a->gauge_verified & 3u) != 3u &&
+        !a->fg1_late_done && a->fg1_late_due_ms > now) {
+        /* SharkyWoA: allow immediate late FG retry upon charger attach. */
         a->fg1_late_due_ms = now;
-    } else if (a->state == ChargeDone || a->state == ChargeFailed) {
+    } else if (pd && (a->state == ChargeDone || a->state == ChargeFailed)) {
         a->diagnostic_due = 1;
     }
 }
 uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]) {
     if (!a->online || !a->enabled || a->pending) return 0;
     if ((a->state == ChargeDone || a->state == ChargeFailed) &&
-        !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && now >= a->pdo2_reprobe_due_ms) {
+        a->pd_online && !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && now >= a->pdo2_reprobe_due_ms) {
         a->pdo2_reprobe_due_ms = 0;
         a->pdo2_reprobes++;
         a->tries = 0;
@@ -317,27 +360,28 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         a->state = ChargeAdapterCheck;
         a->due_ms = now;
     } else if ((a->state == ChargeDone || a->state == ChargeFailed) &&
-               a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
-               a->fg1_late_due_ms != 0 && now >= a->fg1_late_due_ms) {
+               (a->fg1_failed || a->fg2_failed) && (a->gauge_verified & 3u) != 3u &&
+               !a->fg1_late_done && a->fg1_late_due_ms != 0 && now >= a->fg1_late_due_ms) {
         a->fg1_late_done = 1;
+        a->slave = (a->gauge_verified & 1u) ? 1u : 0u;
         a->fg1_failed = 0;
-        a->slave = 0;
+        a->fg2_failed = 0;
         a->tries = 0;
         a->state = ChargeGaugeCheck;
         a->due_ms = now;
     }
     if (now < a->due_ms) return 0;
-    if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
+    if (a->pd_online && (a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
     switch (a->state) {
     case ChargeGaugeCheck:
-        return scalar(a, out, Get, Authentic, 0);
+        return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
     case ChargeGaugeChallenge:
         a->crypto.random(a->challenge, 32); a->tries++;
-        request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = 0; return 52;
+        request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
     case ChargeGaugeDigest:
-        request(a, out, Get, VerifyDigest, 52); out[48] = 0; return 52;
+        request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
     case ChargeGaugeMark:
-        return scalar(a, out, Set, Authentic, 1);
+        return scalar(a, out, Set, a->slave ? SlaveAuthentic : Authentic, 1);
     case ChargeCheckPdVerified:
         return scalar(a, out, Get, PdVerified, 0);
     case ChargeCheckFastchg:
@@ -425,7 +469,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
     }
     switch (a->state) {
     case ChargeGaugeCheck:
-        if (value == 1) {a->gauge_verified |= 1u; gauge_done(a, now);}
+        if (value == 1) {a->gauge_verified |= 1u << a->slave; gauge_done(a, now);}
         else a->state = ChargeGaugeChallenge;
         break;
     case ChargeGaugeChallenge:
@@ -442,7 +486,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         break;
     }
     case ChargeGaugeMark:
-        a->gauge_verified |= 1u;
+        a->gauge_verified |= 1u << a->slave;
         gauge_done(a, now);
         break;
     case ChargeCheckPdVerified:
@@ -563,9 +607,10 @@ uint32_t sheng_charge_auth_wait_ms(const ShengChargeAuth *a, uint64_t now) {
     if (!a->enabled || !a->online || a->pending || a->state == ChargeIdle) return 0;
     if (a->state == ChargeDone || a->state == ChargeFailed) {
         uint64_t next = 0;
-        if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && a->fg1_late_due_ms != 0)
+        if ((a->fg1_failed || a->fg2_failed) && (a->gauge_verified & 3u) != 3u &&
+            !a->fg1_late_done && a->fg1_late_due_ms != 0)
             next = (a->fg1_late_due_ms < a->due_ms) ? a->fg1_late_due_ms : a->due_ms;
-        if (!a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && (!next || a->pdo2_reprobe_due_ms < next))
+        if (a->pd_online && !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && (!next || a->pdo2_reprobe_due_ms < next))
             next = a->pdo2_reprobe_due_ms;
         if (next) return next > now ? (uint32_t)(next - now) : 1;
         return 0;
