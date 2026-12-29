@@ -6182,19 +6182,100 @@ hook_mreq_setURL(id self, SEL _cmd, NSURL *url)
 static NSString *rw_anisette_configured_url(void);
 
 /*
- * accountsd MZAuth request handling (Wave 19):
- * Default mode is RW_AUTH_NATIVE_OFF: pass POST https://auth.itunes.apple.com/auth/v1/native
- * unmodified with native iPadOS User-Agent and live unixnu-sapd SAP v200 signature.
- * Apple routed /auth/v1/native/fast to daiquiri-amp-commerce-sketchy (HTTP 429) and
- * returns HTTP 301 for iTunes/12.13 UA on /auth/v1/native; native /auth/v1/native hits
- * real MZAuth (l7services) directly with zero 429. Explicit /private/var/db/unixnu-auth/auth_native_mode.txt
- * override remains respected.
+ * accountsd MZAuth legacy SAP v200 compatibility rewrite + HTTP 429 Retry-After backoff (Wave 21):
+ * Default mode is RW_AUTH_NATIVE_FAST: rewrite POST https://auth.itunes.apple.com/auth/v1/native
+ * -> /auth/v1/native/fast, preserving all AMSURLRequestEncoder headers, cookies, and HTTP body.
+ * Apple's /auth/v1/native silently returns 0-byte HTTP 200 for native iPadOS UA + SAP v200, and
+ * returns HTTP 500/301 for iTunes/12.13 UA. /auth/v1/native/fast succeeds with HTTP 200 + XML plist,
+ * occasionally gating the first request with HTTP 429 + Retry-After: 10 from sketchy. Respecting
+ * Retry-After and retrying /auth/v1/native/fast succeeds on the same connection once the window elapses.
  */
 static volatile int g_auth_native_log_cnt = 0;
+static volatile int64_t g_auth_native_fast_next_ok_ms = 0LL;
+
+static NSHTTPURLResponse *
+rw_extract_http_response(id result, id error)
+{
+	if (result != nil) {
+		if ([result isKindOfClass:[NSHTTPURLResponse class]]) {
+			return (NSHTTPURLResponse *)result;
+		}
+		if ([result respondsToSelector:@selector(response)]) {
+			id r = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
+			if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+				return (NSHTTPURLResponse *)r;
+			}
+		}
+	}
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *nerr = (NSError *)error;
+		id r = nerr.userInfo[@"AMSServerResponse"];
+		if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+			return (NSHTTPURLResponse *)r;
+		}
+		id r2 = nerr.userInfo[@"NSHTTPURLResponse"];
+		if ([r2 isKindOfClass:[NSHTTPURLResponse class]]) {
+			return (NSHTTPURLResponse *)r2;
+		}
+	}
+	return nil;
+}
+
+static bool
+rw_is_http_429_result_or_error(id result, id error)
+{
+	NSHTTPURLResponse *resp = rw_extract_http_response(result, error);
+	if (resp != nil && resp.statusCode == 429) {
+		return true;
+	}
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *nerr = (NSError *)error;
+		if (nerr.code == 429) {
+			return true;
+		}
+		id scObj = nerr.userInfo[@"AMSStatusCode"];
+		if ([scObj isKindOfClass:[NSNumber class]] && [(NSNumber *)scObj integerValue] == 429) {
+			return true;
+		}
+		NSString *desc = nerr.description;
+		if (desc != nil && ([desc containsString:@"Status Code: 429"] ||
+		    [desc containsString:@"statusCode: 429"] || [desc containsString:@"AMSStatusCode=429"])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static long
+rw_extract_retry_after_sec(id result, id error)
+{
+	long sec = 10L;
+	NSHTTPURLResponse *resp = rw_extract_http_response(result, error);
+	if (resp != nil && [resp.allHeaderFields isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *hdrs = resp.allHeaderFields;
+		for (id k in hdrs) {
+			if ([k isKindOfClass:[NSString class]] &&
+			    [(NSString *)k caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) {
+				id v = hdrs[k];
+				long parsed = [v respondsToSelector:@selector(integerValue)] ? (long)[v integerValue] : 0L;
+				if (parsed > 0L) {
+					sec = parsed;
+				}
+				break;
+			}
+		}
+	}
+	if (sec < 2L) sec = 2L;
+	if (sec > 15L) sec = 15L;
+	return sec;
+}
 
 static id
-rw_rewrite_accountsd_auth_request(id req)
+rw_rewrite_accountsd_auth_request_ex(id req, bool *didRewriteFastOut)
 {
+	if (didRewriteFastOut != NULL) {
+		*didRewriteFastOut = false;
+	}
 	if (!g_is_accountsd || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
 		return req;
 	}
@@ -6232,8 +6313,11 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		mreq.URL = newURL;
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+		if (didRewriteFastOut != NULL) {
+			*didRewriteFastOut = true;
+		}
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 8 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
 			rw_log("unixnu_auth[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
 		}
 		return mreq;
@@ -6244,14 +6328,14 @@ rw_rewrite_accountsd_auth_request(id req)
 			return req;
 		}
 		[mreq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR forHTTPHeaderField:@"User-Agent"];
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 8 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
 			rw_log("unixnu_auth[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13\n");
 		}
 		return mreq;
 	}
-	if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-	    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+	if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 8 &&
+	    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
 		rw_log("unixnu_auth[accountsd]: auth_native mode=direct path=/auth/v1/native (native UA + sapd)\n");
 	}
 	return req;
@@ -6265,13 +6349,92 @@ static void rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^o
 static __thread int t_in_ams_sess_create = 0;
 
 static void
+rw_schedule_auth_native_fast_retry(
+    id retrySess,
+    NSURLRequest *fastReqCopy,
+    int attempt,
+    long retrySec,
+    id lastRes,
+    id lastErr,
+    void (^origDone)(id, id))
+{
+	int64_t now_ms = rw_monotonic_ms();
+	int64_t base_delay_ms = (int64_t)retrySec * 1000LL + (attempt == 1 ? 600LL : 1200LL);
+	int64_t target_ms = now_ms + base_delay_ms;
+	int64_t prev_ok = __atomic_load_n(&g_auth_native_fast_next_ok_ms, __ATOMIC_ACQUIRE);
+	if (prev_ok > target_ms) {
+		target_ms = prev_ok + 300LL;
+	}
+	int64_t delay_ms = target_ms - now_ms;
+	if (delay_ms < 2000LL) delay_ms = 2000LL;
+	if (delay_ms > 18000LL) delay_ms = 18000LL;
+	__atomic_store_n(&g_auth_native_fast_next_ok_ms, now_ms + delay_ms, __ATOMIC_RELEASE);
+
+	rw_log("unixnu_auth[accountsd]: /auth/v1/native/fast HTTP 429 (Retry-After=%lds) -> retry #%d in %lldms\n",
+	    retrySec, attempt, (long long)delay_ms);
+
+	dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, delay_ms * NSEC_PER_MSEC);
+	dispatch_after(when, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			SEL dtpSel = sel_registerName("dataTaskPromiseWithRequest:");
+			SEL finSel = sel_registerName("addFinishBlock:");
+			NSURLRequest *reqCopy = [fastReqCopy copy];
+			if (retrySess == nil || reqCopy == nil || ![retrySess respondsToSelector:dtpSel]) {
+				origDone(lastRes, lastErr);
+				return;
+			}
+			t_in_ams_sess_create++;
+			id prom = ((id (*)(id, SEL, id))objc_msgSend)(retrySess, dtpSel, reqCopy);
+			t_in_ams_sess_create--;
+			if (prom == nil || ![prom respondsToSelector:finSel]) {
+				origDone(lastRes, lastErr);
+				return;
+			}
+			void (^finBlk)(id, id) = ^(id retryRes, id retryErr) {
+				if (rw_is_http_429_result_or_error(retryRes, retryErr) && attempt < 2) {
+					long nextSec = rw_extract_retry_after_sec(retryRes, retryErr);
+					rw_schedule_auth_native_fast_retry(retrySess, fastReqCopy, attempt + 1,
+					    nextSec, retryRes, retryErr, origDone);
+					return;
+				}
+				rw_log("unixnu_auth[accountsd]: /auth/v1/native/fast retry #%d completed (hasRes=%d hasErr=%d)\n",
+				    attempt, retryRes != nil ? 1 : 0, retryErr != nil ? 1 : 0);
+				if (retryRes != nil && retryErr == nil) {
+					origDone(retryRes, nil);
+				} else {
+					origDone(retryRes != nil ? retryRes : lastRes,
+					    retryErr != nil ? retryErr : lastErr);
+				}
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(prom, finSel, finBlk);
+		}
+	});
+}
+
+static void
 rw_prepare_ams_sess_args(id sess, id req, id h2, id __autoreleasing *effReqOut, id __autoreleasing *effH2Out)
 {
-	(void)sess;
 	*effReqOut = req;
 	*effH2Out = h2;
 	if (g_is_accountsd) {
-		*effReqOut = rw_rewrite_accountsd_auth_request(req);
+		bool didFast = false;
+		id effReq = rw_rewrite_accountsd_auth_request_ex(req, &didFast);
+		*effReqOut = effReq;
+		if (didFast && h2 != nil && sess != nil && [effReq isKindOfClass:[NSURLRequest class]]) {
+			NSURLRequest *fastReqCopy = [(NSURLRequest *)effReq copy];
+			void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+			id retrySess = sess;
+			void (^wrappedFast)(id, id) = ^(id result, id error) {
+				if (rw_is_http_429_result_or_error(result, error)) {
+					long retrySec = rw_extract_retry_after_sec(result, error);
+					rw_schedule_auth_native_fast_retry(retrySess, fastReqCopy, 1,
+					    retrySec, result, error, origDone);
+					return;
+				}
+				origDone(result, error);
+			};
+			*effH2Out = wrappedFast;
+		}
 		return;
 	}
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;

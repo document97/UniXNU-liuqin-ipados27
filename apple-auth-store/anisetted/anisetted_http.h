@@ -711,9 +711,10 @@ rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_
 
 /*
  * Read auth_native_mode.txt with C1 security invariants:
- * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_OFF (native POST /auth/v1/native
- *   hits real MZAuth l7services directly with live unixnu-sapd SAP v200 signature,
- *   avoiding Apple's daiquiri-amp-commerce-sketchy HTTP 429 WAF on /auth/v1/native/fast).
+ * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (/auth/v1/native -> /auth/v1/native/fast).
+ *   Apple's /auth/v1/native returns 0-byte HTTP 200 to native iOS/iPadOS UAs carrying legacy SAP v200
+ *   signatures, while /auth/v1/native/fast accepts SAP v200 and returns the full XML auth plist
+ *   (paired with Retry-After backoff in AppleAuthStoreCompat.mm when sketchy returns HTTP 429).
  * - Symlink (ELOOP), non-root, group/world-writable, FIFO, directory, oversized (>64 B), or I/O error
  *   -> fail-closed RW_AUTH_NATIVE_OFF.
  */
@@ -730,7 +731,7 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) {
-		return RW_AUTH_NATIVE_OFF;
+		return (errno == ENOENT) ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
 	}
 	if (fstat(fd, &st) != 0 ||
 	    !rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {

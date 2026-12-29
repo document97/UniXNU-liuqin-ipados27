@@ -1,0 +1,91 @@
+Fix fatal KERN_MEMORY_ERROR in dyld_pager_peek and shared_region_pager_peek on 4 KiB kernels.
+
+On a 4 KiB kernel, assembling a 16 KiB chained-fixup page (dyld_pager_peek) or
+walking a 16 KiB v5 slide page (shared_region_pager_peek) calls vm_fault_page()
+using the caller's fault_info (where interruptible == THREAD_ABORTSAFE). In
+Go-based apps (e.g. Nextin / ProxyTunnel) whose runtime sends asynchronous
+preemption SIGURG every 10 ms, vm_fault_page() returns VM_FAULT_INTERRUPTED.
+Both peek helpers omitted VM_FAULT_INTERRUPTED from their switch(vmfr) and fell
+through to default: return KERN_MEMORY_ERROR, converting a benign signal
+interruption into a fatal SIGBUS / KERN_MEMORY_ERROR crash inside __DATA_CONST
+and __DATA.
+
+Also align dyld_pager_peek() with shared_region_pager_peek() by placing
+peeked pages onto the speculative queue so they are reclaimable, and zero-fill
+tail sub-pages on VM_FAULT_SUCCESS_NO_VM_PAGE instead of failing.
+
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -1001,6 +1001,7 @@
+ 	struct vm_object_fault_info local_fault = *fault_info;
+ 	local_fault.lo_offset = backing_offset;
+ 	local_fault.hi_offset = backing_offset + PAGE_SIZE;
++	local_fault.interruptible = THREAD_UNINT;
+ 
+ retry:
+ 	vm_page_grab_prime();
+@@ -1015,15 +1016,18 @@
+ 		break;
+ 	case VM_FAULT_RETRY:
+ 		goto retry;
++	case VM_FAULT_INTERRUPTED:
++		return KERN_ABORTED;
+ 	case VM_FAULT_MEMORY_SHORTAGE:
+ 		if (vm_page_wait(local_fault.interruptible)) {
+ 			goto retry;
+ 		}
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
++		bzero(buffer, PAGE_SIZE);
+ 		vm_object_paging_end(object);
+ 		vm_object_unlock(object);
+-		return KERN_MEMORY_ERROR;
++		return KERN_SUCCESS;
+ 	default:
+ 		return KERN_MEMORY_ERROR;
+ 	}
+@@ -1033,6 +1037,14 @@
+ 		vm_page_validate_cs_mapped(page, PAGE_SIZE, 0, source);
+ 	}
+ 	const bool tainted = page->vmp_cs_tainted;
++	if (page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++		/* As the source fault of a data request does: a page left on no queue is never reclaimed. */
++		vm_page_lockspin_queues();
++		if (page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++			vm_page_speculate(page, FALSE);
++		}
++		vm_page_unlock_queues();
++	}
+ 	if (!tainted) {
+ 		bcopy(source, buffer, PAGE_SIZE);
+ 	}
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -494,6 +494,8 @@
+ 	vm_prot_t prot;
+ 	kern_return_t error_code;
+ 	vm_fault_return_t vmfr;
++	struct vm_object_fault_info local_fault = *fault_info;
++	local_fault.interruptible = THREAD_UNINT;
+ 
+ retry:
+ 	vm_page_grab_prime();
+@@ -503,14 +505,16 @@
+ 	prot = VM_PROT_READ;
+ 	page = VM_PAGE_NULL;
+ 	vmfr = vm_fault_page(object, backing_offset, VM_PROT_READ, FALSE, FALSE, &prot, &page, &top_page, NULL,
+-	    &error_code, FALSE, fault_info, NULL);
++	    &error_code, FALSE, &local_fault, NULL);
+ 	switch (vmfr) {
+ 	case VM_FAULT_SUCCESS:
+ 		break;
+ 	case VM_FAULT_RETRY:
+ 		goto retry;
++	case VM_FAULT_INTERRUPTED:
++		return KERN_ABORTED;
+ 	case VM_FAULT_MEMORY_SHORTAGE:
+-		if (vm_page_wait(fault_info->interruptible)) {
++		if (vm_page_wait(local_fault.interruptible)) {
+ 			goto retry;
+ 		}
+ 		return KERN_RESOURCE_SHORTAGE;
