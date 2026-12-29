@@ -1,0 +1,44 @@
+Version-independent 4 KiB WeChat callback trampoline fixup for unencrypted text pages.
+
+Matches WeChat's exact 40-byte ARM64 trampoline prologue at page offset 0 inside
+cs_text_fixup_page() (paired with the identical check in FairPlayPager.c for
+cryptid=1 pages) and rewrites the two hardcoded 16 KiB constants (-0x4000 and
+~0x3fff mask) to 4 KiB (-0x1000 and adr x12, #-0x1010; nop; nop) to match
+WeChat's vm_page_size allocator on 4 KiB kernels.
+
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6337,6 +6337,33 @@
+ 			printf("text-fixup: %s+0x%llx (%u bytes) applied\n", f->name, f->offset, f->length);
+ 		}
+ 	}
++	if (vp != NULLVP && vp->v_name != NULL && strcmp(vp->v_name, "WeChat") == 0) {
++		static const uint8_t k_wc_orig[40] = {
++			0xcc, 0x23, 0x00, 0xd1, 0x8c, 0x11, 0x40, 0xd1,
++			0xfe, 0x03, 0x0d, 0xaa, 0x8d, 0x01, 0x40, 0xf9,
++			0xeb, 0xff, 0x9f, 0x92, 0x6b, 0x31, 0x40, 0x91,
++			0x8c, 0x01, 0x0b, 0x8a, 0x8c, 0x01, 0x40, 0xf9,
++			0x80, 0x01, 0x1f, 0xd6, 0x1f, 0x20, 0x03, 0xd5
++		};
++		static const uint8_t k_wc_sub4k[4] = {
++			0x8c, 0x05, 0x40, 0xd1
++		};
++		static const uint8_t k_wc_adr4k[12] = {
++			0x8c, 0x7f, 0xff, 0x10, 0x1f, 0x20, 0x03, 0xd5,
++			0x1f, 0x20, 0x03, 0xd5
++		};
++		uint64_t first8 = 0ULL;
++		memcpy(&first8, kva, sizeof(first8));
++		if (__builtin_expect(first8 == 0xd140118cd10023ccULL, 0) &&
++		    memcmp(kva, k_wc_orig, sizeof(k_wc_orig)) == 0) {
++			memcpy((uint8_t *)kva + 4u, k_wc_sub4k, sizeof(k_wc_sub4k));
++			memcpy((uint8_t *)kva + 16u, k_wc_adr4k, sizeof(k_wc_adr4k));
++			written++;
++			if (os_atomic_inc(&cs_text_fixup_applied, relaxed) <= 16) {
++				printf("text-fixup: WeChat+0x%llx 4K trampoline applied\n", (unsigned long long)page_offset);
++			}
++		}
++	}
+ 	return written;
+ }
+ 

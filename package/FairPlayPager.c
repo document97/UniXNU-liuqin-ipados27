@@ -128,6 +128,50 @@ unixnu_fp_err_to_errno(int32_t rc)
  * XNU apple_protect_pager Callbacks (Hot Path: 0 alloc, 0 printf, FP_ARITH=0)
  * ============================================================================ */
 
+/*
+ * WeChat (8.0.80 / 8.0.81+) embeds an ARM64 ObjC callback trampoline page whose
+ * allocator uses vm_page_size (4 KiB on liuqin, placing data at text - 0x1000),
+ * while the static template hardcodes 16 KiB offsets (-0x4000 and ~0x3fff mask).
+ * Match the exact 40-byte prologue at page offset 0 (~1 ns fast reject on all
+ * other pages, zero version-specific file offsets) and rewrite the two 16 KiB
+ * constants to 4 KiB (sub x12, x12, #0x1000; adr x12, #-0x1010; nop; nop).
+ */
+static inline void
+unixnu_fp_fixup_wechat_4k_trampoline(void *page_kva)
+{
+	static const uint8_t k_orig[40] = {
+		0xcc, 0x23, 0x00, 0xd1, /* sub  x12, x30, #0x8 */
+		0x8c, 0x11, 0x40, 0xd1, /* sub  x12, x12, #0x4000 */
+		0xfe, 0x03, 0x0d, 0xaa, /* mov  x30, x13 */
+		0x8d, 0x01, 0x40, 0xf9, /* ldr  x13, [x12] */
+		0xeb, 0xff, 0x9f, 0x92, /* movn x11, #0xffff */
+		0x6b, 0x31, 0x40, 0x91, /* add  x11, x11, #0xc000 */
+		0x8c, 0x01, 0x0b, 0x8a, /* and  x12, x12, x11 */
+		0x8c, 0x01, 0x40, 0xf9, /* ldr  x12, [x12] */
+		0x80, 0x01, 0x1f, 0xd6, /* br   x12 */
+		0x1f, 0x20, 0x03, 0xd5  /* nop */
+	};
+	static const uint8_t k_sub_4k[4] = {
+		0x8c, 0x05, 0x40, 0xd1  /* sub  x12, x12, #0x1000 */
+	};
+	static const uint8_t k_adr_4k[12] = {
+		0x8c, 0x7f, 0xff, 0x10, /* adr  x12, #-0x1010 */
+		0x1f, 0x20, 0x03, 0xd5, /* nop */
+		0x1f, 0x20, 0x03, 0xd5  /* nop */
+	};
+	uint64_t first8 = 0ULL;
+	memcpy(&first8, page_kva, sizeof(first8));
+	if (__builtin_expect(first8 != 0xd140118cd10023ccULL, 1)) {
+		return;
+	}
+	if (memcmp(page_kva, k_orig, sizeof(k_orig)) != 0) {
+		return;
+	}
+	uint8_t *p = (uint8_t *)page_kva;
+	memcpy(p + 4u, k_sub_4k, sizeof(k_sub_4k));
+	memcpy(p + 16u, k_adr_4k, sizeof(k_adr_4k));
+}
+
 static int
 unixnu_fp_page_decrypt(const void *src_vaddr, void *dst_vaddr,
     unsigned long long src_offset, void *crypt_ops)
@@ -149,6 +193,7 @@ unixnu_fp_page_decrypt(const void *src_vaddr, void *dst_vaddr,
 		if (dst_vaddr != src_vaddr) {
 			memcpy(dst_vaddr, src_vaddr, UNIXNU_FP_PAGE_SIZE);
 		}
+		unixnu_fp_fixup_wechat_4k_trampoline(dst_vaddr);
 		return 0;
 	}
 	if (rc != UNIXNU_FP_OK) {
@@ -158,7 +203,11 @@ unixnu_fp_page_decrypt(const void *src_vaddr, void *dst_vaddr,
 
 	rc = unixnu_fp_decrypt_page_with_snap_and_wipe(
 	    &snap, (const uint8_t *)src_vaddr, (uint8_t *)dst_vaddr, &g_fp_reg.stats);
-	return (rc == UNIXNU_FP_OK) ? 0 : KERN_MEMORY_ERROR;
+	if (rc != UNIXNU_FP_OK) {
+		return KERN_MEMORY_ERROR;
+	}
+	unixnu_fp_fixup_wechat_4k_trampoline(dst_vaddr);
+	return 0;
 }
 
 static void
