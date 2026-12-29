@@ -47,6 +47,11 @@ static void liuqinTryInstallHook(void) {
         pthread_mutex_unlock(&gLiuqinHookMu);
         return;
     }
+    if ([[[NSProcessInfo processInfo] processName] isEqualToString:@"SpringBoard"]) {
+        gLiuqinHookDone = 1;
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
     Class cls = objc_getClass("AVAudioSession");
     if (!cls) {
         pthread_mutex_unlock(&gLiuqinHookMu);

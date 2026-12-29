@@ -30,7 +30,7 @@ char native_liuqin_gpu_log[2048];
 extern volatile uint32_t native_gpu_dcvs[15];
 // v8 thermal cap level from package/ThermalProbe.cpp ([1] GPU, 0..20); absent or 0 = no cap.
 extern volatile uint8_t native_thermal_cap[2] __attribute__((weak_import));
-extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_io_coherent, native_adreno_owned_coherent;
 }
@@ -696,33 +696,27 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     wr(windows[PongGpuGmu], size_t(0x1f841u) * 4u - 0x68000u, (sel & ~0xffu) | (1u << 5));
     wr(windows[PongGpuGmu], size_t(0x1f840u) * 4u - 0x68000u, 1u);
 
-    unsigned floor = 2; // Level 2 = 285 MHz idle floor (Level 1 = 220 MHz when screen off)
+    unsigned floor = 1; // Level 1 = 220 MHz idle floor (pure GX-busy scaling, no touch boost)
     PE_parse_boot_argn("gpu-dcvs-min", &floor, sizeof(floor));
     if (floor < 1) floor = 1;
     if (floor > PongAdrenoPowerLevelCount) floor = PongAdrenoPowerLevelCount;
 
-    unsigned boost_ms = 800;
-    PE_parse_boot_argn("gpu-dcvs-boost-ms", &boost_ms, sizeof(boost_ms));
-    uint64_t boost_abs = 0, wake_abs = 0;
-    nanoseconds_to_absolutetime(uint64_t(boost_ms) * 1000000ull, &boost_abs);
-    nanoseconds_to_absolutetime(50000000ull, &wake_abs);
-
     unsigned cur = PongAdrenoPowerLevelCount; // started at top (level 13 = 900 MHz)
     unsigned cur_bus = PongAdrenoPowerLevels[0].bus;
-    bool last_screen_off = false;
+    unsigned thermal_cap = PongAdrenoPowerLevelCount;
+    unsigned sleepMs = 16;
     native_gpu_dcvs[0] = 1;
     native_gpu_dcvs[1] = cur;
 
     uint64_t last_busy = gmu_busy_ticks();
     uint64_t last_t = mach_absolute_time();
-    uint64_t idle_since = last_t, touch_end = 0, wake_end = 0;
+    uint64_t idle_since = last_t;
     uint64_t run_ns = 0, win_busy = 0, win_ns = 0;
-    uint32_t touches = (&native_hid_input_events != nullptr) ? native_hid_input_events[6] : 0;
     unsigned down = 0, hold = 0, sleep_idle_ticks = 0;
-    bool idle = false, logged_gx_off = false;
+    bool logged_gx_off = false;
 
     for (;;) {
-        IOSleep(last_screen_off ? 100 : 16);
+        IOSleep(sleepMs);
         const uint64_t busy = gmu_busy_ticks();
         const uint64_t t = mach_absolute_time();
         uint64_t ns = 0;
@@ -739,7 +733,6 @@ static void gpu_dcvs_loop(void *, wait_result_t)
         const bool screen_off = (&native_backlight_stats != nullptr) &&
                                 (native_backlight_stats[0] >= 3) &&
                                 (native_backlight_stats[2] == 0);
-        last_screen_off = screen_off;
         if (!screen_off && gmu_ifpc_enabled && gmu_oob_lock) {
             IOLockLock(gmu_oob_lock);
             if (gmu_oob_released) {
@@ -757,19 +750,20 @@ static void gpu_dcvs_loop(void *, wait_result_t)
 
         unsigned want = cur;
         if (screen_off) {
-            // Drop to absolute lowest OPP (220 MHz, bus 5) immediately while display is off.
+            // Drop to absolute lowest OPP (220 MHz) immediately while display is off.
             want = 1;
-            idle = true;
             run_ns = 0;
             down = 0;
         } else {
-            const uint64_t need = (busy_ns * uint64_t(cur_mhz) * 2ull) / ns;
+            // Pure GX-busy scaling: 1.25x headroom for downscaling, 2x for upscaling.
+            // 900 MHz (level 13) requires sustained >=95% GX busy for 400 ms.
+            const uint64_t need = (busy_ns * uint64_t(cur_mhz) * 5ull) / (ns * 4ull);
+            const uint64_t need_up = (busy_ns * uint64_t(cur_mhz) * 2ull) / ns;
             run_ns = (busy_ns * 100ull >= ns * 95ull) ? (run_ns + ns) : 0;
-            bool rested = false;
-            if (busy_ns * 100ull > ns * 85ull || run_ns >= 50000000ull) {
+            if (run_ns >= 400000000ull) {
                 want = PongAdrenoPowerLevelCount;
-            } else if (a730_level_for_mhz(need * 11ull / 10ull) > cur) {
-                want = a730_level_for_mhz(need * 11ull / 10ull);
+            } else if (a730_level_for_mhz(need_up * 11ull / 10ull) > cur) {
+                want = a730_level_for_mhz(need_up * 11ull / 10ull);
             } else if (active) {
                 const uint32_t lower_mhz = (cur > 1) ? (PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - (cur - 1)].hz / 1000000u) : 0;
                 if (cur > floor && need * 10ull <= uint64_t(lower_mhz) * 8ull) {
@@ -782,27 +776,19 @@ static void gpu_dcvs_loop(void *, wait_result_t)
                 absolutetime_to_nanoseconds(t - idle_since, &quiet);
                 if (quiet >= 80000000ull) {
                     want = floor;
-                    rested = true;
                 }
             }
             if (active) idle_since = t;
-            if (rested) idle = true;
-            if (active && idle) {
-                idle = false;
-                wake_end = t + wake_abs;
-                native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+            if (want < floor) want = floor;
+            // GPU thermal ceiling from TSENS: 90/84/78 C cap to 515/645/765 MHz, release below 72 C.
+            const int32_t gpuTemp = (&native_thermal_now != nullptr) ? native_thermal_now[4] : (-2147483647 - 1);
+            if (gpuTemp > 0) {
+                if (gpuTemp >= 90000) thermal_cap = 6;
+                else if (gpuTemp >= 84000) thermal_cap = 8;
+                else if (gpuTemp >= 78000) thermal_cap = 10;
+                else if (gpuTemp < 72000) thermal_cap = PongAdrenoPowerLevelCount;
             }
-            if (boost_abs && (&native_hid_input_events != nullptr) && native_hid_input_events[6] != touches) {
-                touches = native_hid_input_events[6];
-                if (t >= touch_end) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-                touch_end = t + boost_abs;
-            }
-            if (t < touch_end) {
-                want = PongAdrenoPowerLevelCount;
-            } else if (t < wake_end) {
-                const unsigned wake_lvl = a730_level_for_mhz(cur_mhz * 2u > 580u ? cur_mhz * 2u : 580u);
-                if (want < wake_lvl) want = wake_lvl;
-            }
+            if (thermal_cap < PongAdrenoPowerLevelCount && want > thermal_cap) want = thermal_cap;
             if (want < floor) want = floor;
         }
 
@@ -854,6 +840,10 @@ static void gpu_dcvs_loop(void *, wait_result_t)
                 }
             }
         }
+        uint64_t idle_ns = 0;
+        absolutetime_to_nanoseconds(t - idle_since, &idle_ns);
+        const bool quietAtFloor = cur <= floor && idle_ns >= 500000000ull;
+        sleepMs = screen_off ? 64u : (quietAtFloor ? 32u : 16u);
     }
 }
 

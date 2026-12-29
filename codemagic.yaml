@@ -42,7 +42,7 @@ workflows:
           cd "$WORK_ROOT"
           rm -rf UniXNU uefi-sheng
           git clone --recursive https://github.com/UniXNU/UniXNU.git UniXNU
-          git -C UniXNU checkout 8542980d02b4d2cc5c32ee3542de1760b2562aac
+          git -C UniXNU checkout 114d5fa7
           git -C UniXNU submodule update --init --recursive
           cd UniXNU
           shopt -s nullglob
@@ -50,9 +50,9 @@ workflows:
             echo "Applying $(basename "$patch")"
             git apply "$patch"
           done
-          for patch in "$WORK_ROOT/device/patches/adrenometal/"*.patch; do
-            echo "Applying AdrenoMetal $(basename "$patch")"
-            git -C drivers/AdrenoMetal apply "$patch"
+          for patch in "$WORK_ROOT/device/patches/nativemetal/"*.patch; do
+            echo "Applying NativeMetal $(basename "$patch")"
+            git -C drivers/NativeMetal apply "$patch"
           done
           cd "$WORK_ROOT"
           git clone https://github.com/UniXNU/uefi-sheng.git uefi-sheng
@@ -80,7 +80,7 @@ workflows:
           fi
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$PATH"
           echo "PATH=$PATH" >> "$CM_ENV"
-          if [ ! -f "$CACHE_ROOT/runtime-m53/gpuaddon.bin" ] && [ ! -f "$CACHE_ROOT/runtime-m52/gpuaddon.bin" ]; then
+          if [ ! -f "$CACHE_ROOT/runtime-nm1/gpuaddon.bin" ]; then
             if ! command -v rustup >/dev/null; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             fi
@@ -202,9 +202,11 @@ workflows:
           set -eo pipefail
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$HOME/.cargo/bin:$PATH"
           cd "$WORK_ROOT/UniXNU"
-          CACHE_DIR="$CACHE_ROOT/runtime-m54"
+          CACHE_DIR="$CACHE_ROOT/runtime-nm1"
           mkdir -p "$CACHE_DIR"
-          if [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-m53/appsync-signer" ]; then
+          if [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-m54/appsync-signer" ]; then
+            cp -R "$CACHE_ROOT/runtime-m54/appsync-signer" "$CACHE_DIR/appsync-signer"
+          elif [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-m53/appsync-signer" ]; then
             cp -R "$CACHE_ROOT/runtime-m53/appsync-signer" "$CACHE_DIR/appsync-signer"
           fi
           SEED_CACHE_DIR="$CACHE_DIR"

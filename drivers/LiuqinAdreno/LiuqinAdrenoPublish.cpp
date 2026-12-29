@@ -26,6 +26,7 @@ extern "C" volatile uint32_t native_adreno_table_switches[8];
  * NativeAdrenoPublish/Submit; avoids arm64e chained fixup imports in XnuPrelink. */
 extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t) { return -1; }
 extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *, void (*)(void *), void *) { return KERN_NOT_SUPPORTED; }
+extern "C" void sheng_sched_note_gpu_client_thread(void) {}
 extern "C" { volatile uint32_t native_gpu_dcvs[15]; }
 
 namespace {

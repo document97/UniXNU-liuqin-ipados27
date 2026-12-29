@@ -192,52 +192,25 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 
-# Adapt NativeLegacyDisplay DPU direct scanout to auto-detect liuqin's active DPU 8.1 pipes, CTL, boot IOVA, and stride.
+# Adapt NativeLegacyDisplay (GopFramebuffer @ 9c23b508) DPU direct scanout to auto-detect liuqin's active SM8475 DPU 8.1 pipes, CTL, boot IOVA, and stride.
 nld_path = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
 nld_text = nld_path.read_text()
 if 'directBootStride' not in nld_text:
     replacements = [
         (
-            '    bool directOn=false,directBoot=true;\n'
-            '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
-            '    void startDirect() {\n'
-            '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
-            '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
-            '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
-            '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
-            '        if(memory)memory->release();\n'
-            '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
-            '        IOWorkLoop *loop=getWorkLoop();\n'
-            '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
-            '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
-            '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
-            '            return;\n'
-            '        }\n'
-            '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
-            '        directOn=true;gDirectDisplay=this;\n'
-            '    }',
-            '    bool directOn=false,directBoot=true;\n'
+            '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;',
             '    uint32_t directPipes[4]={0x4000,0x6000,0,0},directPipeDeltas[4]={0,0,0,0};\n'
             '    unsigned directPipeCount=0;\n'
             '    uint32_t directCtlFlush=0x15018,directFlushMask=0x3;\n'
-            '    uint32_t directBootIova=0xb8000000U,directBootStride=0x1c20;\n'
-            '    void startDirect() {\n'
-            '        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));\n'
-            '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
-            '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
-            '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
-            '        if(memory)memory->release();\n'
-            '        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));\n'
-            '        IOWorkLoop *loop=getWorkLoop();\n'
-            '        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;\n'
-            '        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
-            '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
-            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
-            '            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}\n'
-            '            return;\n'
-            '        }\n'
+            '    uint32_t directBootIova=0xb8000000U,directBootStride=0x1c20;',
+        ),
+        (
+            '        if(!ml && !directBoot && mdp && pool[entry].iova && mdp[(kVig[0]+0x14)/4]==pool[entry].iova)',
+            '        if(!ml && !directBoot && mdp && directPipeCount && pool[entry].iova && mdp[(directPipes[0]+0x14)/4]==pool[entry].iova+directPipeDeltas[0])',
+        ),
+        (
+            '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+            '        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);',
             '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
             '        PE_Video video={};\n'
             '        if(!PE_current_console(&video) && video.v_baseAddr && video.v_rowBytes) {\n'
@@ -266,14 +239,12 @@ if 'directBootStride' not in nld_text:
             '        }\n'
             '        if(!directPipeCount || !directFlushMask) {\n'
             '            IOLog("dpu-scanout: no active pipe matched boot=0x%x stride=%u; staying on copy path\\n",directBootIova,directBootStride);\n'
-            '            return;\n'
+            '            loop->removeEventSource(latchTimer);loop->removeEventSource(fenceTimer);\n'
+            '            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);\n'
+            '            mdp=nullptr;publishOneLayer();return;\n'
             '        }\n'
             '        uint32_t fmtBefore=0,fmtAfter=0;\n'
             '        for(unsigned k=0;k<directPipeCount;++k) {\n'
-            '            /* Clear DPU 8.1 SSPP_SRC_FORMAT BIT(8) (ALPHA_ENABLE) so 32-bit BGRA\n'
-            '             * compositor surfaces scan out opaque instead of blending Liquid Glass\n'
-            '             * alpha<255 pixels against the black mixer background (fixes dark desktop\n'
-            '             * on dpu-scanout=2; matches hardware-verified PongDpu8Backend). */\n'
             '            const uint32_t p=directPipes[k];\n'
             '            const uint32_t fmt=mdp[(p+0x30u)/4];\n'
             '            const uint32_t opaque=fmt & ~(1u<<8);\n'
@@ -282,54 +253,46 @@ if 'directBootStride' not in nld_text:
             '        }\n'
             '        IOLog("dpu-scanout: active pipes=%u mask=0x%x ctl=0x%x boot=0x%x/%u fmt=0x%x->0x%x\\n",\n'
             '              directPipeCount,directFlushMask,directCtlFlush,directBootIova,directBootStride,fmtBefore,fmtAfter);\n'
-            '        directOn=true;gDirectDisplay=this;\n'
-            '    }',
+            '        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);',
         ),
         (
-            '    void flip(uint32_t iova,uint32_t stride) {\n'
-            '        shownStride=stride;\n'
-            '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
+            '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}\n'
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
             '        mdp[kCtlFlush/4]=0x3;\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '    }',
-            '    void flip(uint32_t iova,uint32_t stride) {\n'
-            '        shownStride=stride;\n'
+            '        __asm__ volatile("dsb sy" ::: "memory");',
             '        for(unsigned k=0;k<directPipeCount;++k) {\n'
             '            const uint32_t p=directPipes[k];\n'
             '            mdp[(p+0x14)/4]=iova+directPipeDeltas[k];\n'
-            '            mdp[(p+0x24)/4]=stride&0xffff;\n'
+            '            mdp[(p+0x24)/4]=effStride&0xffff;\n'
             '        }\n'
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
             '        mdp[directCtlFlush/4]=directFlushMask;\n'
-            '        __asm__ volatile("dsb sy" ::: "memory");\n'
-            '    }',
+            '        __asm__ volatile("dsb sy" ::: "memory");',
         ),
         (
-            '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);\n'
-            '        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}',
-            '        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[directCtlFlush/4],ns,shownSlot,pendingSlot);\n'
-            '        if((mdp[directCtlFlush/4]&directFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}',
+            '        const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;',
+            '        const uint32_t flush=mdp?mdp[directCtlFlush/4]:0u;',
         ),
         (
-            '    void directToBoot() {\n'
-            '        if(!directOn || directBoot)return;\n'
-            '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n'
-            '        native_legacy_direct[8]=native_legacy_direct[8]+1;\n'
-            '    }',
-            '    void directToBoot() {\n'
-            '        if(!directOn || directBoot)return;\n'
-            '        flip(directBootIova,directBootStride);directBoot=true;shownSlot=-1;\n'
-            '        native_legacy_direct[8]=native_legacy_direct[8]+1;\n'
-            '    }',
+            '            } else if(!counterPending) {\n'
+            '                pending=(flush&0x3)!=0;',
+            '            } else if(!counterPending) {\n'
+            '                pending=(flush&directFlushMask)!=0;',
+        ),
+        (
+            '        uint32_t bootIova=kBootIova;\n'
+            '        uint32_t bootStride=kBootStride;',
+            '        uint32_t bootIova=directBootIova;\n'
+            '        uint32_t bootStride=directBootStride;',
         ),
     ]
-    if all(old_s in nld_text for old_s, _ in replacements):
-        for old_s, new_s in replacements:
-            nld_text = nld_text.replace(old_s, new_s, 1)
-        nld_path.write_text(nld_text)
-    else:
-        print('note: skipping legacy DPU direct-scanout patch (upstream GopFramebuffer refactored; dpu-scanout=0 on liuqin)')
+    missing = [i for i, (old_s, _) in enumerate(replacements) if old_s not in nld_text]
+    if missing:
+        sys.exit(f'NativeLegacyDisplay.cpp DPU direct-scanout anchor(s) missing: {missing}')
+    for old_s, new_s in replacements:
+        nld_text = nld_text.replace(old_s, new_s, 1)
+    nld_path.write_text(nld_text)
+    print('Patched NativeLegacyDisplay.cpp for SM8475 DPU 8.1 direct scanout (dpu-scanout=2)')
 
 # Disable vc-text=1 framebuffer text mirroring once WindowServer presents its first swap so
 # kernel printf lines stop drawing over the live iPadOS desktop (defined in osfmk/console/serial_console.c).
@@ -560,7 +523,7 @@ extern "C" void boot_progress_cancel_scanout(void) {vc_console_mirror_disable();
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
 // Optional GPU/DPU/trace symbols: hidden weak no-op defaults so ld emits zero chained fixup imports.
-// When no GPU driver is linked, report 0/0 fences ready so DPU direct scanout does not stall waiting on a GPU fence.
+// Strong definitions in libAdreno740.a, ShengUfs, or board drivers override these when linked.
 extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
     if (submitted) *submitted = 0;
     if (retired) *retired = 0;
@@ -572,13 +535,45 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_fences
     if (detail) {detail[0] = 0; detail[1] = 0; detail[2] = 0;}
     return true;
 }
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_both_rings_fences(uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw) {
+    if (r0_sub) *r0_sub = 0; if (r0_hw) *r0_hw = 0; if (r1_sub) *r1_sub = 0; if (r1_hw) *r1_hw = 0;
+    return false;
+}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) {return false;}
+extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_register_display_wake(void (*)(void *), void *) {}
+extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
+extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_disarm_display_watch(void) {}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) {return false;}
+extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_scanout_released(void) {}
+class IOService;
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_gop_gpu_withdraw(IOService *, void *) {return false;}
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_gpu_note_display_wait(void) {}
+extern "C" __attribute__((weak, visibility("hidden"))) int sheng_dpu_vblank_register(void (*)(void *), void *) {return -1;}
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_dpu_vblank_arm(bool) {}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_dpu_ubwc_ready(void) {return false;}
+extern "C" __attribute__((weak, visibility("hidden"))) void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_dpu_query_ubwc_surface(uint64_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, bool cur_active) {return !cur_active;}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_width(OSObject *, uint32_t) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_height(OSObject *, uint32_t) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) {return 0;}
+extern "C" __attribute__((weak, visibility("hidden"))) OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) {return nullptr;}
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak, visibility("hidden"))) bool sheng_display_standby_mmio_ready(void) {return true;}
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) volatile uint32_t native_ufs_dpu_state = 0;
 extern "C" __attribute__((weak, visibility("hidden"))) int native_gpu_trace_enabled(void) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t native_gpu_trace_snapshot(void *, uint32_t) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) int boot_kthread_report_nth(const char *, unsigned, char *, unsigned, char *, unsigned) {return -1;}
-extern "C" __attribute__((weak, visibility("hidden"))) volatile uint32_t native_adreno_method_stats[20][4] = {};
+extern "C" __attribute__((weak, visibility("hidden"))) volatile uint32_t native_adreno_method_stats[22][4] = {};
 extern "C" __attribute__((weak, visibility("hidden"))) volatile uint32_t native_keyboard_lid_closed = 0;
 static IOLock *gLiuqinGccLock = nullptr, *gLiuqinSmmuLock = nullptr;
 static IOLock *liuqinGetLock(IOLock **slot) {

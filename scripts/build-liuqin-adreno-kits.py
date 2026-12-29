@@ -133,7 +133,7 @@ sources += sorted(p for p in (ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
 sources += [ROOT / 'kits/AdrenoFirmware/AdrenoFirmware.c']
 sources += sorted(p for p in (ROOT / 'drivers/Adreno740').glob('NativeAdreno*.cpp')
-                  if p.name not in EXCLUDED_ADRENO740)
+                  if p.name not in EXCLUDED_ADRENO740 and not p.name.endswith('Test.cpp'))
 sources += [
     LIUQIN_ADRENO / 'PongAdrenoPower.c',
     LIUQIN_ADRENO / 'PongAdrenoClocks.c',
