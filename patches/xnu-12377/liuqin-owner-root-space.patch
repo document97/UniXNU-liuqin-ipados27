@@ -1,6 +1,6 @@
 Report the persistent /private/var Data volume's shared container space on "/" on iPadOS
-(adapted from UniXNU macos-owner-volume-group.patch; rebased onto UniXNU 114d5fa7
-native-union-statfs-fsid.patch).
+(adapted from UniXNU macos-owner-volume-group.patch; rebased onto liuqin-union-one-volume.patch
+and UniXNU 114d5fa7).
 
 On genuine single-container iPadOS devices, "/" and "/private/var" share one APFS container,
 so statfs("/") and getattrlist("/") report the full container capacity (~85.9 GB) while
@@ -17,19 +17,19 @@ and set f_bavail = min(scaled_dbavail, f_bfree). Falls back immediately to "/"'s
 vfsstat when "/private/var" is unmounted.
 
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
-index 3d4b4b8..66725a8 100644
+index 3c58205..7799e72 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -251,6 +251,8 @@ native_root_union_covered(mount_t mp)
- }
- #endif /* !XNU_TARGET_OS_OSX */
+@@ -239,6 +239,8 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+ 
+ extern mount_t native_union_identity(mount_t mp);
  
 +extern void native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap);
 +
  /*
   * Attempt to pack a string. This is a special case of a variable width attribute.
   *
-@@ -1134,6 +1136,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1117,6 +1119,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  			goto out;
  		}
  #endif
@@ -38,7 +38,7 @@ index 3d4b4b8..66725a8 100644
  		 * Did we ask for something the filesystem doesn't support?
  		 */
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index 5b038ca..6c91440 100644
+index a5325e9..8109159 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -5037,15 +5037,20 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
@@ -179,9 +179,9 @@ index 5b038ca..6c91440 100644
  	return 0;
  }
  
-@@ -13504,3 +13540,166 @@ vnode_isappendonly(vnode_t vp)
- {
- 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
+@@ -13523,3 +13559,166 @@ native_union_identity(mount_t mp)
+ 	}
+ 	return mp;
  }
 +
 +bool
@@ -347,19 +347,19 @@ index 5b038ca..6c91440 100644
 +	vfs_unbusy(dmp);
 +}
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 88a51c4..979b4cf 100644
+index da92e9e..77beea0 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -3748,6 +3748,8 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
-  *	vfs_update_vfsstat:???
-  *	munge_statfs:EFAULT
-  */
+@@ -3751,6 +3751,8 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+ extern mount_t native_union_identity(mount_t mp);
+ #define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
+ 
 +extern bool native_owner_root_space(mount_t mp, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail);
 +
  /* ARGSUSED */
  int
  statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
-@@ -3825,6 +3827,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+@@ -3828,6 +3830,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
  	sfs->f_blocks = vsfs->f_blocks;
  	sfs->f_bfree = vsfs->f_bfree;
  	sfs->f_bavail = vsfs->f_bavail;
@@ -367,7 +367,7 @@ index 88a51c4..979b4cf 100644
  	sfs->f_files = vsfs->f_files;
  	sfs->f_ffree = vsfs->f_ffree;
  	sfs->f_fsid = vsfs->f_fsid;
-@@ -14690,6 +14693,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14664,6 +14667,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  {
  	int             error;
  	int             my_size, copy_size;
@@ -379,7 +379,7 @@ index 88a51c4..979b4cf 100644
  
  	if (is_64_bit) {
  		struct user64_statfs sfs;
-@@ -14700,9 +14708,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14674,9 +14682,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
  		sfs.f_iosize = (user64_long_t)sfsp->f_iosize;
@@ -392,7 +392,7 @@ index 88a51c4..979b4cf 100644
  		sfs.f_files = (user64_long_t)sfsp->f_files;
  		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
  		sfs.f_fsid = sfsp->f_fsid;
-@@ -14730,7 +14738,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14704,7 +14712,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		 * have to fudge the numbers here in that case.   We inflate the blocksize in order
  		 * to reflect the filesystem size as best we can.
  		 */
@@ -401,7 +401,7 @@ index 88a51c4..979b4cf 100644
  		    /* Hack for 4061702 . I think the real fix is for Carbon to
  		     * look for some volume capability and not depend on hidden
  		     * semantics agreed between a FS and carbon.
-@@ -14740,9 +14748,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14714,9 +14722,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		     * disk as they look huge. This change should not affect
  		     * XSAN as they should not setting these to -1..
  		     */
@@ -414,7 +414,7 @@ index 88a51c4..979b4cf 100644
  			int             shift;
  
  			/*
-@@ -14755,7 +14763,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14729,7 +14737,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  			 * being smaller than f_bsize.
  			 */
  			for (shift = 0; shift < 32; shift++) {
@@ -423,7 +423,7 @@ index 88a51c4..979b4cf 100644
  					break;
  				}
  				if ((sfsp->f_bsize << (shift + 1)) > INT_MAX) {
-@@ -14763,9 +14771,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14737,9 +14745,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  				}
  			}
  #define __SHIFT_OR_CLIP(x, s)   ((((x) >> (s)) > INT_MAX) ? INT_MAX : ((x) >> (s)))
@@ -436,7 +436,7 @@ index 88a51c4..979b4cf 100644
  #undef __SHIFT_OR_CLIP
  			sfs.f_bsize = (user32_long_t)(sfsp->f_bsize << shift);
  			sfs.f_iosize = (int)lmax(sfsp->f_iosize, sfsp->f_bsize);
-@@ -14773,9 +14781,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14747,9 +14755,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  			/* filesystem is small enough to be reported honestly */
  			sfs.f_bsize = (user32_long_t)sfsp->f_bsize;
  			sfs.f_iosize = (user32_long_t)sfsp->f_iosize;
