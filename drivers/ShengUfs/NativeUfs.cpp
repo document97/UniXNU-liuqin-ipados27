@@ -1821,15 +1821,42 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   return ok;
 }
 
+// Several runs of the store window read together (RamBlock's long changed runs): each run's 4096-byte blocks relative to the window, as
+// native_ufs_store_read takes them; ShengUfs keeps up to kReadPipe of them in flight (hostReadRuns). Returns 1 when every run was read.
 struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+extern "C" volatile uint32_t native_ufs_readv_enabled = 1;
 
 extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
 {
-  if (!runs || !count) return 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+  if (!gStoreRegionBlocks || !runs || !count) return 0;
+  if (!__atomic_load_n (&native_ufs_readv_enabled, __ATOMIC_ACQUIRE)) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+    }
+    return 1;
   }
-  return 1;
+  for (uint32_t i = 0; i < count; ++i) {
+    const NativeUfsStoreRun &r = runs[i];
+    if (!r.dst || !r.blocks || r.rel >= gStoreRegionBlocks || r.blocks > gStoreRegionBlocks - r.rel) return 0;
+  }
+  const uint64_t t0 = mach_absolute_time ();
+  uint32_t total = 0;
+  int ok = 1;
+  for (uint32_t off = 0; off < count; off += 16) {
+    const uint32_t batch = count - off > 16 ? 16 : count - off;
+    UfsReadRun abs[16];
+    for (uint32_t i = 0; i < batch; ++i) {
+      const NativeUfsStoreRun &r = runs[off + i];
+      abs[i] = UfsReadRun{gStoreRegionFirst + r.rel, r.blocks, r.dst};
+      total += r.blocks;
+    }
+    if (hostReadRuns (0, abs, batch) != kIOReturnSuccess) {
+      ok = 0;
+      break;
+    }
+  }
+  storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', total);
+  return ok;
 }
 
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)

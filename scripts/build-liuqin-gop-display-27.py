@@ -524,32 +524,13 @@ extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
 // Optional GPU/DPU/trace symbols: hidden weak no-op defaults so ld emits zero chained fixup imports.
 // Strong definitions in libAdreno740.a, ShengUfs, or board drivers override these when linked.
-extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
-    if (submitted) *submitted = 0;
-    if (retired) *retired = 0;
-    return true;
-}
-extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
-    if (submitted) *submitted = 0;
-    if (retired) *retired = 0;
-    if (detail) {detail[0] = 0; detail[1] = 0; detail[2] = 0;}
-    return true;
-}
-extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_both_rings_fences(uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw) {
-    if (r0_sub) *r0_sub = 0; if (r0_hw) *r0_hw = 0; if (r1_sub) *r1_sub = 0; if (r1_hw) *r1_hw = 0;
-    return false;
-}
-extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_surface_fence(uint64_t, uint64_t, uint64_t, void *) {return false;}
-extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_register_display_wake(void (*)(void *), void *) {}
-extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
-extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_disarm_display_watch(void) {}
-extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) {return false;}
-extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_scanout_released(void) {}
+// Strong definitions for native_adreno_{fences,fences_detail,both_rings_fences,surface_fence,
+// register_display_wake,arm_display_watch,disarm_display_watch,ring_done_lockfree,
+// scanout_released} live in libAdreno740.a, and sheng_dpu_vblank_{register,arm,last_abs}
+// live in ShengDisplayStandby.o (archived after LegacyDisplaySupport27.o in this archive).
+// Do NOT define hidden weak stubs here or they shadow the real GPU/VBlank hooks at link time.
 class IOService;
 extern "C" __attribute__((weak, visibility("hidden"))) bool native_gop_gpu_withdraw(IOService *, void *) {return false;}
-extern "C" __attribute__((weak, visibility("hidden"))) int sheng_dpu_vblank_register(void (*)(void *), void *) {return -1;}
-extern "C" __attribute__((weak, visibility("hidden"))) void sheng_dpu_vblank_arm(bool) {}
-extern "C" __attribute__((weak, visibility("hidden"))) uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) bool native_dpu_ubwc_ready(void) {return false;}
 extern "C" __attribute__((weak, visibility("hidden"))) void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
 extern "C" __attribute__((weak, visibility("hidden"))) bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) {return false;}

@@ -451,6 +451,26 @@ static void hostSlotGive (const UfsSlot &slot, bool pooled)
   IOLockUnlock (gSlotLock);
 }
 
+// Non-blocking slot acquire for pipelining extra commands while the caller already holds at least one slot.
+// Returns false in panic, when another thread is queued (preserving FIFO fairness), or when no slot is free.
+static bool hostSlotTryTake (UfsSlot *out, bool *pooled)
+{
+  *pooled = false;
+  if (gHostPanic || !gSlotLock) return false;
+  IOLockLock (gSlotLock);
+  if (!gSlotFree || gSlotWaitHead) {
+    IOLockUnlock (gSlotLock);
+    return false;
+  }
+  const unsigned index = static_cast<unsigned> (__builtin_ctz (gSlotFree));
+  gSlotFree &= ~(1U << index);
+  if (++gSlotsBusy > gSlotsPeak) gSlotsPeak = gSlotsBusy;
+  IOLockUnlock (gSlotLock);
+  *pooled = true;
+  *out = ufsSlot (index);
+  return true;
+}
+
 // A command the device refused for now: BUSY (0x08) or TASK SET FULL (0x28), as when more commands are queued than it accepts. It is
 // sent again after a short pause, up to kBusyRetries times; any other status is final.
 static constexpr unsigned kBusyRetries = 50;
@@ -519,6 +539,114 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
   }
   hostSlotGive (slot, pooled);
   return status;
+}
+
+struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
+static constexpr unsigned kReadPipe = 4;
+
+// Read multiple 4096-byte LBA runs on `lun` with up to kReadPipe commands in flight simultaneously.
+// Acquires the first slot blocking and additional pipeline slots non-blocking so concurrent callers never deadlock.
+static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, uint32_t count)
+{
+  if (!gHost.ready || !runs || !count) return kIOReturnBadArgument;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!runs[i].dst || !runs[i].blocks || runs[i].lba > 0xffffffffULL - (runs[i].blocks - 1)) {
+      return kIOReturnBadArgument;
+    }
+  }
+  if (count == 1 && runs[0].blocks <= kXferMax / 4096) {
+    return hostRead4k (lun, runs[0].lba, runs[0].blocks, runs[0].dst);
+  }
+  struct PipeItem {
+    UfsSlot slot;
+    bool pooled;
+    uint64_t lba;
+    uint32_t blocks;
+    void *dst;
+    bool direct;
+    uint64_t deadline;
+  };
+  PipeItem pipe[kReadPipe];
+  unsigned head = 0, tail = 0, inFlight = 0;
+  uint32_t runIdx = 0, runOff = 0;
+  UfsPrd prd[kMaxPrds];
+  IOReturn firstError = kIOReturnSuccess;
+
+  while (firstError == kIOReturnSuccess && (runIdx < count || inFlight > 0)) {
+    while (firstError == kIOReturnSuccess && runIdx < count && inFlight < kReadPipe) {
+      UfsSlot slot = {};
+      bool pooled = false;
+      if (inFlight == 0) {
+        slot = hostSlotTake (&pooled);
+      } else if (!hostSlotTryTake (&slot, &pooled)) {
+        break;
+      }
+      const uint32_t rem = runs[runIdx].blocks - runOff;
+      const uint64_t curLba = runs[runIdx].lba + runOff;
+      uint8_t *curDst = static_cast<uint8_t *> (runs[runIdx].dst) + uint64_t (runOff) * 4096ULL;
+      uint32_t chunk = rem > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : rem;
+      const unsigned prds = hostBuildPrds (curDst, uint64_t (chunk) * 4096ULL, prd);
+      if (!prds && chunk > kDataMax / 4096) {
+        chunk = kDataMax / 4096;
+      }
+      runOff += chunk;
+      if (runOff == runs[runIdx].blocks) {
+        ++runIdx;
+        runOff = 0;
+      }
+      gRootDiagnostic.lba = curLba;
+      __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+      uint8_t cdb[10] = { 0x28, 0, uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
+                          0, uint8_t (chunk >> 8), uint8_t (chunk), 0 };
+      uint64_t deadline = 0;
+      uint32_t scsi = 0;
+      IOReturn st = hostScsiIssue (slot, lun, cdb, 10, 2, chunk * 4096U, 1000000, &deadline, &scsi,
+                                   prds ? prd : nullptr, prds, prds ? curDst : nullptr);
+      if (st != kIOReturnSuccess) {
+        hostSlotGive (slot, pooled);
+        firstError = st;
+        break;
+      }
+      pipe[tail] = { slot, pooled, curLba, chunk, curDst, prds != 0, deadline };
+      tail = (tail + 1) % kReadPipe;
+      ++inFlight;
+    }
+    if (inFlight > 0) {
+      PipeItem &item = pipe[head];
+      head = (head + 1) % kReadPipe;
+      --inFlight;
+      uint32_t scsi = 0;
+      IOReturn st = hostScsiAwait (item.slot, lun, item.blocks * 4096U, item.deadline, &scsi,
+                                   item.direct ? item.dst : nullptr, 2);
+      for (unsigned attempt = 0; hostRetryable (st, scsi, attempt); ++attempt) {
+        const unsigned retryPrds = item.direct ? hostBuildPrds (item.dst, uint64_t (item.blocks) * 4096ULL, prd) : 0;
+        uint8_t cdb[10] = { 0x28, 0, uint8_t (item.lba >> 24), uint8_t (item.lba >> 16), uint8_t (item.lba >> 8), uint8_t (item.lba),
+                            0, uint8_t (item.blocks >> 8), uint8_t (item.blocks), 0 };
+        st = hostScsiDir (item.slot, lun, cdb, 10, 2, item.blocks * 4096U, 1000000, &scsi,
+                          retryPrds ? prd : nullptr, retryPrds, retryPrds ? item.dst : nullptr);
+        if (st == kIOReturnSuccess && !retryPrds) {
+          item.direct = false;
+        }
+      }
+      if (st == kIOReturnSuccess && !item.direct) {
+        memcpy (item.dst, item.slot.data, item.blocks * 4096U);
+      }
+      hostSlotGive (item.slot, item.pooled);
+      if (st != kIOReturnSuccess && firstError == kIOReturnSuccess) {
+        firstError = st;
+      }
+    }
+  }
+  while (inFlight > 0) {
+    PipeItem &item = pipe[head];
+    head = (head + 1) % kReadPipe;
+    --inFlight;
+    uint32_t scsi = 0;
+    (void) hostScsiAwait (item.slot, lun, item.blocks * 4096U, item.deadline, &scsi,
+                          item.direct ? item.dst : nullptr, 2);
+    hostSlotGive (item.slot, item.pooled);
+  }
+  return firstError;
 }
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
