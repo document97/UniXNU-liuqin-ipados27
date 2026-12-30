@@ -87,6 +87,14 @@ void native_aks_call(uint32_t selector, int32_t result) {
     if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
     aks_publish();
 }
+int native_aks_per_user_not_found(void) { return -1; }
+int native_aks_soft_screen_lock(void) { return -1; }
+void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) {
+    (void)selector;
+    (void)scalar_in_count;
+    (void)scalar_in0;
+    (void)result;
+}
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
     if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||
