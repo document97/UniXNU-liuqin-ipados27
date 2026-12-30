@@ -547,7 +547,6 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_ring_d
 extern "C" __attribute__((weak, visibility("hidden"))) void native_adreno_scanout_released(void) {}
 class IOService;
 extern "C" __attribute__((weak, visibility("hidden"))) bool native_gop_gpu_withdraw(IOService *, void *) {return false;}
-extern "C" __attribute__((weak, visibility("hidden"))) void sheng_gpu_note_display_wait(void) {}
 extern "C" __attribute__((weak, visibility("hidden"))) int sheng_dpu_vblank_register(void (*)(void *), void *) {return -1;}
 extern "C" __attribute__((weak, visibility("hidden"))) void sheng_dpu_vblank_arm(bool) {}
 extern "C" __attribute__((weak, visibility("hidden"))) uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}

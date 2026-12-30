@@ -687,6 +687,13 @@ static unsigned a730_level_for_mhz(uint64_t mhz)
     return PongAdrenoPowerLevelCount;
 }
 
+static volatile uint64_t g_display_wait_ts = 0;
+
+extern "C" void sheng_gpu_note_display_wait(void)
+{
+    __atomic_store_n(&g_display_wait_ts, mach_absolute_time(), __ATOMIC_RELEASE);
+}
+
 static void gpu_dcvs_loop(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "liuqin-gpu-dcvs");
@@ -774,11 +781,19 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             } else {
                 uint64_t quiet = 0;
                 absolutetime_to_nanoseconds(t - idle_since, &quiet);
-                if (quiet >= 80000000ull) {
+                if (quiet >= 250000000ull) {
                     want = floor;
                 }
             }
             if (active) idle_since = t;
+            const uint64_t dw = __atomic_load_n(&g_display_wait_ts, __ATOMIC_ACQUIRE);
+            if (dw && t >= dw) {
+                uint64_t dw_age = 0;
+                absolutetime_to_nanoseconds(t - dw, &dw_age);
+                if (dw_age < 200000000ull && want < 6u) {
+                    want = 6u; // 515 MHz display-wait responsiveness floor
+                }
+            }
             if (want < floor) want = floor;
             // GPU thermal ceiling from TSENS: 90/84/78 C cap to 515/645/765 MHz, release below 72 C.
             const int32_t gpuTemp = (&native_thermal_now != nullptr) ? native_thermal_now[4] : (-2147483647 - 1);
@@ -840,10 +855,7 @@ static void gpu_dcvs_loop(void *, wait_result_t)
                 }
             }
         }
-        uint64_t idle_ns = 0;
-        absolutetime_to_nanoseconds(t - idle_since, &idle_ns);
-        const bool quietAtFloor = cur <= floor && idle_ns >= 500000000ull;
-        sleepMs = screen_off ? 64u : (quietAtFloor ? 32u : 16u);
+        sleepMs = screen_off ? 64u : 16u;
     }
 }
 

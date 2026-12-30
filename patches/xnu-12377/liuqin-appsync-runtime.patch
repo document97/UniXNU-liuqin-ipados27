@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8597,6 +8597,153 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8597,6 +8597,229 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
  	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
  	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
@@ -84,10 +84,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		    aas_lib_stage, aas_lib_status, aas_exec_stage, aas_exec_status);
 +	}
 +	/* One-time purge of stale on-disk icon caches (e.g. transparent 56 px Settings icons
-+	 * rendered on earlier GPU-backed iconservicesagent boots before FORCE_SOFTWARE_RENDERER=1). */
++	 * rendered on earlier boots before NativeMetal V2 + FORCE_SOFTWARE_RENDERER=0). */
 +	{
-+		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-2";
-+		static const char *const ic_dirs[] = {
++		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-3";
++		static const char *const ic_roots[] = {
 +			"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
 +			"/private/var/mobile/Library/Caches/com.apple.IconsCache",
 +			"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
@@ -98,56 +98,132 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		if (!vnode_lookup(ic_marker, 0, &ic_mvp, ic_ctx)) {
 +			vnode_put(ic_mvp);
 +		} else {
++			enum { IC_MAX_DIRS = 64, IC_PATH_LEN = 512 };
 +			int ic_removed = 0;
++			unsigned ic_qhead = 0, ic_qtail = 0, ic_rm_cnt = 0;
 +			char *ic_buf = kalloc_data(4096, Z_WAITOK);
-+			char *ic_path = kalloc_data(512, Z_WAITOK);
-+			for (unsigned d = 0; ic_buf && ic_path && d < sizeof(ic_dirs) / sizeof(ic_dirs[0]); ++d) {
-+				vnode_t dvp = NULLVP;
-+				if (vnode_lookup(ic_dirs[d], 0, &dvp, ic_ctx) != 0) {
-+					continue;
++			char *ic_path = kalloc_data(IC_PATH_LEN, Z_WAITOK);
++			char *ic_q = kalloc_data(IC_MAX_DIRS * IC_PATH_LEN, Z_WAITOK);
++			char *ic_rm = kalloc_data(IC_MAX_DIRS * IC_PATH_LEN, Z_WAITOK);
++			if (ic_buf && ic_path && ic_q && ic_rm) {
++				for (unsigned d = 0; d < sizeof(ic_roots) / sizeof(ic_roots[0]) && ic_qtail < IC_MAX_DIRS; ++d) {
++					strlcpy(ic_q + ic_qtail * IC_PATH_LEN, ic_roots[d], IC_PATH_LEN);
++					ic_qtail++;
 +				}
-+				uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
-+				int eof = 0;
-+				while (uio && !eof) {
-+					uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
-+					uio_addiov(uio, CAST_USER_ADDR_T(ic_buf), 4096);
-+					int entries = 0;
-+					if (VNOP_READDIR(dvp, uio, 0, &eof, &entries, ic_ctx) != 0) {
-+						break;
-+					}
-+					const size_t used = 4096 - (size_t)uio_resid(uio);
-+					if (!used) {
-+						break;
-+					}
-+					for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
-+						const struct dirent *ent = (const struct dirent *)(ic_buf + at);
-+						if (!ent->d_reclen) {
-+							break;
++				/* Also discover /private/var/folders/<bucket>/<sub>/C/com.apple.iconservices{,.store}. */
++				vnode_t fvp = NULLVP;
++				if (vnode_lookup("/private/var/folders", 0, &fvp, ic_ctx) == 0) {
++					static char bnames[16][64];
++					unsigned bcnt = 0;
++					uio_t buio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++					int beof = 0;
++					while (buio && !beof && bcnt < 16) {
++						uio_reset(buio, uio_offset(buio), UIO_SYSSPACE, UIO_READ);
++						uio_addiov(buio, CAST_USER_ADDR_T(ic_buf), 4096);
++						int entries = 0;
++						if (VNOP_READDIR(fvp, buio, 0, &beof, &entries, ic_ctx) != 0) { break; }
++						const size_t used = 4096 - (size_t)uio_resid(buio);
++						if (!used) { break; }
++						for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && bcnt < 16;) {
++							const struct dirent *ent = (const struct dirent *)(ic_buf + at);
++							if (!ent->d_reclen) { break; }
++							if (ent->d_namlen > 0 && ent->d_namlen < 64 && ent->d_name[0] != '.' &&
++							    !(ent->d_namlen == 2 && ent->d_name[0] == 'z' && ent->d_name[1] == 'z')) {
++								memcpy(bnames[bcnt], ent->d_name, ent->d_namlen);
++								bnames[bcnt++][ent->d_namlen] = 0;
++							}
++							at += ent->d_reclen;
 +						}
-+						if (ent->d_namlen > 0 && ent->d_namlen < 200 &&
-+						    !(ent->d_namlen == 1 && ent->d_name[0] == '.') &&
-+						    !(ent->d_namlen == 2 && ent->d_name[0] == '.' && ent->d_name[1] == '.')) {
-+							snprintf(ic_path, 512, "%s/%.*s", ic_dirs[d], (int)ent->d_namlen, ent->d_name);
-+							struct unlink_args req = {.path = scratch + 0xc00};
-+							int32_t res = 0;
-+							if (!copyout(ic_path, req.path, strlen(ic_path) + 1) && !unlink(p, &req, &res)) {
-+								ic_removed++;
++					}
++					if (buio) { uio_free(buio); }
++					vnode_put(fvp);
++					for (unsigned bi = 0; bi < bcnt; ++bi) {
++						snprintf(ic_path, IC_PATH_LEN, "/private/var/folders/%s", bnames[bi]);
++						vnode_t bvp = NULLVP;
++						if (vnode_lookup(ic_path, 0, &bvp, ic_ctx) != 0) { continue; }
++						uio_t suio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++						int seof = 0;
++						while (suio && !seof) {
++							uio_reset(suio, uio_offset(suio), UIO_SYSSPACE, UIO_READ);
++							uio_addiov(suio, CAST_USER_ADDR_T(ic_buf), 4096);
++							int entries = 0;
++							if (VNOP_READDIR(bvp, suio, 0, &seof, &entries, ic_ctx) != 0) { break; }
++							const size_t used = 4096 - (size_t)uio_resid(suio);
++							if (!used) { break; }
++							for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++								const struct dirent *ent = (const struct dirent *)(ic_buf + at);
++								if (!ent->d_reclen) { break; }
++								if (ent->d_namlen > 0 && ent->d_namlen < 128 && ent->d_name[0] != '.') {
++									if (ic_qtail < IC_MAX_DIRS) {
++										snprintf(ic_q + ic_qtail * IC_PATH_LEN, IC_PATH_LEN, "/private/var/folders/%s/%.*s/C/com.apple.iconservices", bnames[bi], (int)ent->d_namlen, ent->d_name);
++										ic_qtail++;
++									}
++									if (ic_qtail < IC_MAX_DIRS) {
++										snprintf(ic_q + ic_qtail * IC_PATH_LEN, IC_PATH_LEN, "/private/var/folders/%s/%.*s/C/com.apple.iconservices.store", bnames[bi], (int)ent->d_namlen, ent->d_name);
++										ic_qtail++;
++									}
++								}
++								at += ent->d_reclen;
 +							}
 +						}
-+						at += ent->d_reclen;
++						if (suio) { uio_free(suio); }
++						vnode_put(bvp);
 +					}
 +				}
-+				if (uio) {
-+					uio_free(uio);
++				while (ic_qhead < ic_qtail) {
++					const char *cur_dir = ic_q + ic_qhead * IC_PATH_LEN;
++					ic_qhead++;
++					vnode_t dvp = NULLVP;
++					if (vnode_lookup(cur_dir, 0, &dvp, ic_ctx) != 0) { continue; }
++					uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++					int eof = 0;
++					while (uio && !eof) {
++						uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++						uio_addiov(uio, CAST_USER_ADDR_T(ic_buf), 4096);
++						int entries = 0;
++						if (VNOP_READDIR(dvp, uio, 0, &eof, &entries, ic_ctx) != 0) { break; }
++						const size_t used = 4096 - (size_t)uio_resid(uio);
++						if (!used) { break; }
++						for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++							const struct dirent *ent = (const struct dirent *)(ic_buf + at);
++							if (!ent->d_reclen) { break; }
++							if (ent->d_namlen > 0 && ent->d_namlen < 200 &&
++							    !(ent->d_namlen == 1 && ent->d_name[0] == '.') &&
++							    !(ent->d_namlen == 2 && ent->d_name[0] == '.' && ent->d_name[1] == '.')) {
++								snprintf(ic_path, IC_PATH_LEN, "%s/%.*s", cur_dir, (int)ent->d_namlen, ent->d_name);
++								struct unlink_args req = {.path = scratch + 0xc00};
++								int32_t res = 0;
++								if (!copyout(ic_path, req.path, strlen(ic_path) + 1)) {
++									int uerr = unlink(p, &req, &res);
++									if (uerr == 0) {
++										ic_removed++;
++									} else if ((uerr == EPERM || uerr == EISDIR) && ic_qtail < IC_MAX_DIRS && ic_rm_cnt < IC_MAX_DIRS) {
++										strlcpy(ic_q + ic_qtail * IC_PATH_LEN, ic_path, IC_PATH_LEN);
++										ic_qtail++;
++										strlcpy(ic_rm + ic_rm_cnt * IC_PATH_LEN, ic_path, IC_PATH_LEN);
++										ic_rm_cnt++;
++									}
++								}
++							}
++							at += ent->d_reclen;
++						}
++					}
++					if (uio) { uio_free(uio); }
++					vnode_put(dvp);
 +				}
-+				vnode_put(dvp);
++				for (int ri = (int)ic_rm_cnt - 1; ri >= 0; --ri) {
++					const char *rdir = ic_rm + (unsigned)ri * IC_PATH_LEN;
++					struct rmdir_args rreq = {.path = scratch + 0xc00};
++					int32_t res = 0;
++					if (!copyout(rdir, rreq.path, strlen(rdir) + 1) && !rmdir(p, &rreq, &res)) {
++						ic_removed++;
++					}
++				}
 +			}
-+			if (ic_path) {
-+				kfree_data(ic_path, 512);
-+			}
-+			if (ic_buf) {
-+				kfree_data(ic_buf, 4096);
-+			}
++			if (ic_rm) { kfree_data(ic_rm, IC_MAX_DIRS * IC_PATH_LEN); }
++			if (ic_q) { kfree_data(ic_q, IC_MAX_DIRS * IC_PATH_LEN); }
++			if (ic_path) { kfree_data(ic_path, IC_PATH_LEN); }
++			if (ic_buf) { kfree_data(ic_buf, 4096); }
 +			(void)native_gpu_addon_write(ic_marker, (const uint8_t *)"1\n", 2, 0644, ic_ctx);
 +			printf("[liuqin-icon-cache] purged=%d\n", ic_removed);
 +		}

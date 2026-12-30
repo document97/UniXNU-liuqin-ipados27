@@ -1,0 +1,79 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f5a18a2..24cb1f1 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -19,6 +19,12 @@
+ #include <CommonCrypto/CommonDigest.h>
+ #include <dlfcn.h>
+ #include <mach/mach.h>
++#if !TARGET_OS_OSX
++#include <libkern/OSCacheControl.h>
++#if __has_include(<ptrauth.h>)
++#include <ptrauth.h>
++#endif
++#endif
+ #if __has_include(<IOKit/IOKitLib.h>)
+ #include <IOKit/IOKitLib.h>
+ #else
+@@ -3284,8 +3290,61 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+ static void nm_v2_ws_register_queue(id queue);
+ static void nm_v2_ws_drain_pending_submits(void);
+ 
++#if !TARGET_OS_OSX
++static bool nm_v2_read_task(uintptr_t address, void *data, size_t size) {
++    vm_size_t got = 0;
++    return vm_read_overwrite(mach_task_self(), address, size, (vm_address_t)data, &got) == KERN_SUCCESS && got == size;
++}
++static bool nm_v2_write_task(uintptr_t address, const void *data, size_t size) {
++    return vm_write(mach_task_self(), address, (vm_offset_t)data, (mach_msg_type_number_t)size) == KERN_SUCCESS;
++}
++static unsigned nm_v2_patch_fb_bgra_branch(uintptr_t site) {
++    uint32_t word = 0;
++    if (!nm_v2_read_task(site, &word, sizeof word)) return 0x6E40;
++    if (word == 0xd503201fu) return 0x6E42;
++    if (word != 0x37000608u) return 0x6E41;
++    const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
++    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0x6E51;
++    const uint32_t nop = 0xd503201fu;
++    const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof nop) == KERN_SUCCESS;
++    const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
++    sys_icache_invalidate((void *)site, sizeof nop);
++    if (!wrote) return 0x6E52;
++    if (!restored) return 0x6E53;
++    return 0x6E42;
++}
++static void nm_v2_apply_ios27_fb_bgra(void) {
++    const char *prog = getprogname();
++    if (!prog || strcmp(prog, "backboardd") != 0 || !nm_v2_bootarg_set("fb-bgra=1")) return;
++    CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
++    if (!start) {
++        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: iOS27 fb-bgra skipped (CARenderServerStart missing)");
++        return;
++    }
++#if __has_feature(ptrauth_calls)
++    const uintptr_t startAddr = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer);
++#else
++    const uintptr_t startAddr = (uintptr_t)start;
++#endif
++    const uintptr_t slide = startAddr - 0x1846dce88ULL;
++    const float one = 1.0f, never = 1e30f;
++    const uint8_t off = 0;
++    const bool w1 = nm_v2_write_task(0x1e7021014ULL + slide, &one, sizeof one);
++    const bool w2 = nm_v2_write_task(0x1e7021104ULL + slide, &never, sizeof never);
++    const bool w3 = nm_v2_write_task(0x1e702116cULL + 156ULL + slide, &off, sizeof off);
++    const unsigned br = nm_v2_patch_fb_bgra_branch(0x184461928ULL + slide);
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: iOS27 fb-bgra applied (headroom=%d thresh=%d mirror=%d branch=0x%x)",
++           w1 ? 1 : 0, w2 ? 1 : 0, w3 ? 1 : 0, br);
++}
++#endif
++
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     if (!nm_v2_is_compositor_name(getprogname())) return;
++#if !TARGET_OS_OSX
++    nm_v2_apply_ios27_fb_bgra();
++#endif
+ 
+     // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+     if (!nm_v2_bootarg_set("ca-triple-buffer=0")) {
