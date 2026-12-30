@@ -1,5 +1,6 @@
 Report the persistent /private/var Data volume's shared container space on "/" on iPadOS
-(adapted from UniXNU macos-owner-volume-group.patch).
+(adapted from UniXNU macos-owner-volume-group.patch; rebased onto UniXNU 114d5fa7
+native-union-statfs-fsid.patch).
 
 On genuine single-container iPadOS devices, "/" and "/private/var" share one APFS container,
 so statfs("/") and getattrlist("/") report the full container capacity (~85.9 GB) while
@@ -15,26 +16,20 @@ TotalSystemCapacity (5.81 GB "iPadOS") and TotalDataCapacity (80.09 GB) remain i
 and set f_bavail = min(scaled_dbavail, f_bfree). Falls back immediately to "/"'s own
 vfsstat when "/private/var" is unmounted.
 
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 3d4b4b8..66725a8 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -238,6 +238,7 @@
+@@ -251,6 +251,8 @@ native_root_union_covered(mount_t mp)
  }
+ #endif /* !XNU_TARGET_OS_OSX */
  
- extern mount_t native_union_identity(mount_t mp);
 +extern void native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap);
- 
++
  /*
   * Attempt to pack a string. This is a special case of a variable width attribute.
-@@ -1018,7 +1019,7 @@
- 	vs.f_vol_name = NULL;
- 	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
- 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
--	mnt = vp->v_mount;
-+	mnt = native_union_identity(vp->v_mount);
- 
- 	/* Check for invalid or dead mounts. */
- 	if (!mnt || mnt == dead_mountp) {
-@@ -1119,6 +1120,7 @@
+  *
+@@ -1134,6 +1136,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  			goto out;
  		}
  #endif
@@ -42,9 +37,11 @@ vfsstat when "/private/var" is unmounted.
  		/*
  		 * Did we ask for something the filesystem doesn't support?
  		 */
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..6c91440 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -5037,15 +5037,20 @@
+@@ -5037,15 +5037,20 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
  			error = SYSCTL_OUT(req, sfs, sizeof(*sfs));
  		} else if (is_64_bit) {
  			struct user64_statfs *sfs = &sfsbuf->osfs64;
@@ -68,7 +65,7 @@ vfsstat when "/private/var" is unmounted.
  			sfs->f_files = (user64_long_t)sp->f_files;
  			sfs->f_ffree = (user64_long_t)sp->f_ffree;
  			sfs->f_fsid = sp->f_fsid;
-@@ -5058,6 +5063,11 @@
+@@ -5058,30 +5063,37 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
  		} else {
  			struct user32_statfs *sfs = &sfsbuf->osfs32;
  			long temp;
@@ -80,7 +77,13 @@ vfsstat when "/private/var" is unmounted.
  
  			bzero(sfs, sizeof(*sfs));
  			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
-@@ -5068,7 +5078,7 @@
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+-			 * It's possible for there to be more than 2^^31 blocks in the filesystem, so we
++			 * It's possible for there to be more than 2^^31 blocks in the size of this
++			 * filesystem, so we have to be careful here.  We could overflow f_blocks
++			 * in that case.  The old statfs structure didn't know about this, so we
  			 * have to fudge the numbers here in that case.   We inflate the blocksize in order
  			 * to reflect the filesystem size as best we can.
  			 */
@@ -89,7 +92,18 @@ vfsstat when "/private/var" is unmounted.
  				int             shift;
  
  				/*
-@@ -5081,7 +5091,7 @@
+-				 * Work out how far we have to shift the block count down to make it fit.
+-				 * Note that it's possible to have to shift so far that the resulting
+-				 * blocksize would be unreportably large.  At that point, we will clip
+-				 * any values that don't fit.
+-				 *
+-				 * For safety's sake, we also ensure that f_iosize is never reported as
++				 * Move the blocks count right until it fits into a 32-bit
++				 * signed integer and the blocksize left by the same amount.
++				 * Make sure we don't shift f_bsize into negative values.
++				 * Make sure f_bsize doesn't overflow a 32-bit signed value.
++				 * This will result in f_bsize being at most 0x40000000.
++				 * We also clamp f_iosize to avoid the possibility of it
  				 * being smaller than f_bsize.
  				 */
  				for (shift = 0; shift < 32; shift++) {
@@ -98,7 +112,7 @@ vfsstat when "/private/var" is unmounted.
  						break;
  					}
  					if ((((long long)sp->f_bsize) << (shift + 1)) > INT_MAX) {
-@@ -5089,9 +5099,9 @@
+@@ -5089,24 +5101,23 @@ sysctl_vfs_ctlbyfsid(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
  					}
  				}
  #define __SHIFT_OR_CLIP(x, s)   ((((x) >> (s)) > INT_MAX) ? INT_MAX : ((x) >> (s)))
@@ -111,7 +125,16 @@ vfsstat when "/private/var" is unmounted.
  #undef __SHIFT_OR_CLIP
  				sfs->f_bsize = (user32_long_t)(sp->f_bsize << shift);
  				temp = lmax(sp->f_iosize, sp->f_bsize);
-@@ -5104,9 +5114,9 @@
+-				if (temp > INT32_MAX) {
+-					error = EINVAL;
+-					kfree_type(typeof(*sfsbuf), sfsbuf);
+-					goto out;
++				if (temp > INT_MAX) {
++					sfs->f_iosize = (user32_long_t)INT_MAX;
++				} else {
++					sfs->f_iosize = (user32_long_t)temp;
+ 				}
+-				sfs->f_iosize = (user32_long_t)temp;
  			} else {
  				sfs->f_bsize = (user32_long_t)sp->f_bsize;
  				sfs->f_iosize = (user32_long_t)sp->f_iosize;
@@ -124,7 +147,7 @@ vfsstat when "/private/var" is unmounted.
  			}
  			sfs->f_files = (user32_long_t)sp->f_files;
  			sfs->f_ffree = (user32_long_t)sp->f_ffree;
-@@ -7650,6 +7660,31 @@
+@@ -7650,6 +7661,31 @@ vfs_update_vfsstat(mount_t mp, vfs_context_t ctx, __unused int eventtype)
  		mp->mnt_vfsstat.f_fssubtype = va.f_fssubtype;
  	}
  
@@ -156,9 +179,9 @@ vfsstat when "/private/var" is unmounted.
  	return 0;
  }
  
-@@ -13523,3 +13558,166 @@
- 	}
- 	return mp;
+@@ -13504,3 +13540,166 @@ vnode_isappendonly(vnode_t vp)
+ {
+ 	return os_atomic_load(&vp->v_ext_flag, relaxed) & VE_APPENDONLY;
  }
 +
 +bool
@@ -323,17 +346,20 @@ vfsstat when "/private/var" is unmounted.
 +	}
 +	vfs_unbusy(dmp);
 +}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 88a51c4..979b4cf 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -3749,6 +3749,7 @@
+@@ -3748,6 +3748,8 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+  *	vfs_update_vfsstat:???
   *	munge_statfs:EFAULT
   */
- extern mount_t native_union_identity(mount_t mp);
 +extern bool native_owner_root_space(mount_t mp, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail);
- #define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
- 
++
  /* ARGSUSED */
-@@ -3824,6 +3825,7 @@
+ int
+ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+@@ -3825,6 +3827,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
  	sfs->f_blocks = vsfs->f_blocks;
  	sfs->f_bfree = vsfs->f_bfree;
  	sfs->f_bavail = vsfs->f_bavail;
@@ -341,7 +367,7 @@ vfsstat when "/private/var" is unmounted.
  	sfs->f_files = vsfs->f_files;
  	sfs->f_ffree = vsfs->f_ffree;
  	sfs->f_fsid = vsfs->f_fsid;
-@@ -14674,6 +14676,11 @@
+@@ -14690,6 +14693,11 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  {
  	int             error;
  	int             my_size, copy_size;
@@ -353,7 +379,7 @@ vfsstat when "/private/var" is unmounted.
  
  	if (is_64_bit) {
  		struct user64_statfs sfs;
-@@ -14684,9 +14691,9 @@
+@@ -14700,9 +14708,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
  		sfs.f_iosize = (user64_long_t)sfsp->f_iosize;
@@ -366,7 +392,7 @@ vfsstat when "/private/var" is unmounted.
  		sfs.f_files = (user64_long_t)sfsp->f_files;
  		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
  		sfs.f_fsid = sfsp->f_fsid;
-@@ -14714,7 +14721,7 @@
+@@ -14730,7 +14738,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		 * have to fudge the numbers here in that case.   We inflate the blocksize in order
  		 * to reflect the filesystem size as best we can.
  		 */
@@ -375,7 +401,7 @@ vfsstat when "/private/var" is unmounted.
  		    /* Hack for 4061702 . I think the real fix is for Carbon to
  		     * look for some volume capability and not depend on hidden
  		     * semantics agreed between a FS and carbon.
-@@ -14724,9 +14731,9 @@
+@@ -14740,9 +14748,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		     * disk as they look huge. This change should not affect
  		     * XSAN as they should not setting these to -1..
  		     */
@@ -388,7 +414,7 @@ vfsstat when "/private/var" is unmounted.
  			int             shift;
  
  			/*
-@@ -14739,7 +14746,7 @@
+@@ -14755,7 +14763,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  			 * being smaller than f_bsize.
  			 */
  			for (shift = 0; shift < 32; shift++) {
@@ -397,7 +423,7 @@ vfsstat when "/private/var" is unmounted.
  					break;
  				}
  				if ((sfsp->f_bsize << (shift + 1)) > INT_MAX) {
-@@ -14747,9 +14754,9 @@
+@@ -14763,9 +14771,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  				}
  			}
  #define __SHIFT_OR_CLIP(x, s)   ((((x) >> (s)) > INT_MAX) ? INT_MAX : ((x) >> (s)))
@@ -410,7 +436,7 @@ vfsstat when "/private/var" is unmounted.
  #undef __SHIFT_OR_CLIP
  			sfs.f_bsize = (user32_long_t)(sfsp->f_bsize << shift);
  			sfs.f_iosize = (int)lmax(sfsp->f_iosize, sfsp->f_bsize);
-@@ -14757,9 +14764,9 @@
+@@ -14773,9 +14781,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  			/* filesystem is small enough to be reported honestly */
  			sfs.f_bsize = (user32_long_t)sfsp->f_bsize;
  			sfs.f_iosize = (user32_long_t)sfsp->f_iosize;

@@ -14,9 +14,10 @@ only when csblob_get_platform_binary(blob) is true and csblob_get_identity(blob)
 matches an enabled rule's exact code-signing identity.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 116a3f8..d686b3b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7016,6 +7016,223 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7269,6 +7269,223 @@ exec_extract_strings(struct image_params *imgp)
  		}
  	}
  
@@ -241,17 +242,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/security/mac_base.c b/security/mac_base.c
+index 2491966..8dec8e2 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -156,6 +156,7 @@
- #endif
- 
- #include <libkern/section_keywords.h>
-+#include <sys/codesign.h>
- 
- /*
-  * define MB_DEBUG to display run-time debugging information
-@@ -1700,5 +1701,148 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1788,6 +1788,149 @@ done:
  			}
  		}
  	}
@@ -400,3 +394,4 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	}
  	return error;
  }
+ 

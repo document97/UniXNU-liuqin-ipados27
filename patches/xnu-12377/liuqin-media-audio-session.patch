@@ -1,8 +1,9 @@
-diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
---- a/bsd/kern/kern_exec.c	2026-12-16 19:01:31
-+++ b/bsd/kern/kern_exec.c	2026-12-26 23:55:00
-@@ -6897,6 +6897,103 @@
- 		imgp->ip_envc++;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a77d2f2..bf0a1b2 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7150,6 +7150,103 @@ exec_extract_strings(struct image_params *imgp)
+ 		}
  	}
  
 +	/* Liuqin media audio-session & SpringBoard fullscreen compatibility: inject
@@ -105,16 +106,13 @@ diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-diff -ruN a/security/mac_base.c b/security/mac_base.c
---- a/security/mac_base.c	2026-12-16 19:01:34
-+++ b/security/mac_base.c	2026-12-26 23:55:00
-@@ -88,7 +88,57 @@
- #include <sys/proc_internal.h>
- #include <sys/kauth.h>
- #include <sys/sysproto.h>
-+#include <kern/kalloc.h>
-+#include <sys/vnode.h>
-+#include <pexpert/pexpert.h>
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 14228d0..a95aac9 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -109,6 +109,53 @@
+ #include <sys/codesign.h>
+ #include <pexpert/pexpert.h>
  
 +static bool
 +liuqin_is_user_app_path(const char *path)
@@ -163,13 +161,13 @@ diff -ruN a/security/mac_base.c b/security/mac_base.c
 +	return matched;
 +}
 +
- #include <mach/exception_types.h>
- #include <mach/vm_types.h>
- #include <mach/vm_prot.h>
-@@ -1614,6 +1665,23 @@
+ /*
+  * define MB_DEBUG to display run-time debugging information
+  * #define MB_DEBUG 1
+@@ -1706,6 +1753,23 @@ done:
+ 			}
+ 		}
  	}
- 
- done:
 +	if (uap->call == 0x5a && strcmp(target, "AMFI") == 0) {
 +		uint32_t lq_native = 0;
 +		PE_parse_boot_argn("liuqin-longform-route", &lq_native, sizeof(lq_native));
