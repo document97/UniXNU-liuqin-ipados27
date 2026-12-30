@@ -134,6 +134,7 @@ void seIrq(void *context) {
 
 // Strongly defined by GopFramebuffer (NativeLegacyDisplay.cpp in 9c23b508+).
 extern "C" volatile uint32_t native_legacy_panel_off;
+extern "C" void sheng_battery_panel_blank(int blank) __attribute__((weak_import));
 
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
@@ -235,6 +236,7 @@ class ShengBacklight : public IOService {
                 e.blEnRetries = 0;
                 const uint8_t val = e.sendingBlEn ? (uint8_t)(e.blEnInit | kBlEnBit) : (uint8_t)(e.blEnInit & (uint8_t)(~kBlEnBit));
                 __atomic_store_n(&native_legacy_panel_off, e.sendingBlEn == 0 ? 1u : 0u, __ATOMIC_RELEASE);
+                if (&sheng_battery_panel_blank) sheng_battery_panel_blank(e.sendingBlEn == 0 ? 1 : 0);
                 IOLog("liuqin backlight: BL_EN -> %d (reg=0x%02x tgt=%u)\n", (int)e.sendingBlEn, (unsigned)val, target);
                 if (e.sendingBlEn == 1 && e.written != (int32_t)target) {
                     e.sending = target;
@@ -711,7 +713,6 @@ extern "C" void sheng_backlight_lid(bool closed) {
 // and restores lastLitLevel on every wake.
 extern "C" void liuqin_display_standby_notify(bool off);
 extern "C" void liuqin_gpu_display_notify(bool off) __attribute__((weak_import));
-extern "C" void sheng_battery_panel_blank(int blank) __attribute__((weak_import));
 extern "C" void sheng_display_standby_notify(bool off) {
     const uint32_t next = off ? 1u : 0u;
     __atomic_store_n(&native_legacy_panel_off, next, __ATOMIC_RELEASE);

@@ -26,6 +26,7 @@ extern "C" {
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL 10u      /* BATT_CHG_CTRL_LIM (SET: 0..15 index; GET on SM8475: uA) */
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX 11u  /* BATT_CHG_CTRL_LIM_MAX */
 #define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u     /* BATT_CONSTANT_CURRENT (uA) */
+#define SHENG_BATTMGR_XM_PROP_FASTCHGMODE 0x26u   /* XM_PROP_FASTCHGMODE (38, liuqin-t-oss: 1 = 2:1 charge pump active) */
 #define SHENG_BATTMGR_XM_PROP_THERMAL_REMOVE 0x53u /* XM_PROP_THERMAL_REMOVE (83, liuqin-t-oss: 80=WLS_END, 81=SHUTDOWN_DELAY, 82=FAKE_TEMP, 83=THERMAL_REMOVE) */
 #define SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE 0x57u /* XM_PROP_FB_BLANK_STATE (87, liuqin-t-oss: 86=THERMAL_TEMP, 87=FB_BLANK_STATE; 1=blank, 0=unblank) */
 #define SHENG_BATTMGR_XM_PROP_FG1_RM 0x78u         /* XM_PROP_FG1_RM (120, liuqin-t-oss dual BQ27Z561 master remaining mAh) */
@@ -49,7 +50,7 @@ enum {
      * thermal level/max, charge current, adapter real type, adapter max watts, PD verified,
      * pack 0 auth, slave auth (skipped on single-cell liuqin), input suspended. */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmThermalLevelMax, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmThermalLevelMax, BmFastchgMode, BmFields
 };
 
 typedef struct {

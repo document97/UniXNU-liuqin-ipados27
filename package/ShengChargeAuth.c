@@ -500,7 +500,11 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         if (value == 1) {
             a->adapter_verified = 1;
             diagnostics(a, 0);
+        } else if (a->mipps_attempts >= MippsMaxAttempts) {
+            a->adapter_verified = 1;
+            diagnostics(a, 0);
         } else {
+            a->mipps_attempts++;
             a->tries = 0; a->state = ChargeAdapterCheck;
         }
         break;

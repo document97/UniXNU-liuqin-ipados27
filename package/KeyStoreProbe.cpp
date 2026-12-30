@@ -87,8 +87,39 @@ void native_aks_call(uint32_t selector, int32_t result) {
     if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
     aks_publish();
 }
-int native_aks_per_user_not_found(void) { return -1; }
-int native_aks_soft_screen_lock(void) { return -1; }
+int native_aks_per_user_not_found(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 0;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-user-notfound", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+int native_aks_soft_screen_lock(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 0;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-screen-lock", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+int native_aks_ref_key_enabled(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 1;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-refkey", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
 void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) {
     (void)selector;
     (void)scalar_in_count;

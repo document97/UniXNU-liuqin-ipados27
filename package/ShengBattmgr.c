@@ -47,6 +47,7 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_SLAVE_AUTHENTIC, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, 0x25, 0},
     [BmThermalLevelMax] = {SHENG_BATTMGR_OP_BATTERY_GET, SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX, 1},
+    [BmFastchgMode] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_XM_PROP_FASTCHGMODE, 0},
 };
 #define NO_CYCLE 0xff
 
