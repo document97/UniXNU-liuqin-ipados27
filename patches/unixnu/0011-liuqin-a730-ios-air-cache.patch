@@ -1,0 +1,128 @@
+diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -142,10 +142,13 @@ def build_plugin(target='ios27', pagesize=None):
+ 
+ 
+-def build_native_plugin(target='macos27', pagesize=None):
++def build_native_plugin(target='macos27', pagesize=None, os_root=None):
+     pagesize = resolve_pagesize({'page_size': pagesize} if pagesize is not None else None)
+     out_dir = ROOT / f'build/native-metal-plugin-{target}'
++    extra = []
++    if target == 'ios27' and os_root is not None:
++        extra += ['--os-root', str(os_root), '--ios-air-cache', '--air-chip', '0x07030002']
+     script('build-native-metal-plugin.py', '--target', target,
+-           '--out', out_dir / 'NativeAdrenoMetal.bundle', '--pagesize', str(pagesize))
++           '--out', out_dir / 'NativeAdrenoMetal.bundle', '--pagesize', str(pagesize), *extra)
+     return out_dir
+ 
+ 
+@@ -540,7 +543,7 @@ def main():
+                     prime_list = (make_prime_list(request, work, mount)
+                                   if request['target'] == 'macos27' and gpu_backend == 'm2v' else None)
+-                    plugin = (build_native_plugin(request['target'], pagesize=pagesize)
++                    plugin = (build_native_plugin(request['target'], pagesize=pagesize, os_root=mount)
+                               if request['target'] in ('macos27', 'ios27') and gpu_backend == 'native'
+                               else build_plugin(request['target'], pagesize=pagesize))
+                     extra = []
+                     if prime_list is not None:
+diff --git a/scripts/build-native-metal-plugin.py b/scripts/build-native-metal-plugin.py
+--- a/scripts/build-native-metal-plugin.py
++++ b/scripts/build-native-metal-plugin.py
+@@ -540,7 +540,8 @@ def ensure_desktop_seed_air_cache_tar(source: Path, mesa_src: Path, mesa_host: P
+                                       tools: dict, explicit_os_root: Path | None,
+                                       seed_cache_dir: Path = DEFAULT_SEED_CACHE_DIR,
+                                       framework_relpaths: tuple[str, ...] = CORE_DESKTOP_FRAMEWORK_RELPATHS,
+-                                      require_explicit_os_root: bool = False) -> Path | None:
++                                      require_explicit_os_root: bool = False,
++                                      air_chip: str | None = None) -> Path | None:
+     """Build or reuse a deterministic .nmir3 seed tar.gz for the configured OS frameworks."""
+     air_dir = source / 'cpp/air-to-nir'
+     precomp_cpp = air_dir / 'tools/nm_air_precompile.cpp'
+@@ -589,6 +590,8 @@ def ensure_desktop_seed_air_cache_tar(source: Path, mesa_src: Path, mesa_host: P
+         seed_key_hasher = compiler_hash.copy()
+         for digest in sorted(slices_by_sha):
+             seed_key_hasher.update(digest.encode())
++        if air_chip:
++            seed_key_hasher.update(f'chip={air_chip}'.encode())
+         seed_key = seed_key_hasher.hexdigest()
+ 
+         seed_cache_dir.mkdir(parents=True, exist_ok=True)
+@@ -644,10 +647,10 @@ def ensure_desktop_seed_air_cache_tar(source: Path, mesa_src: Path, mesa_host: P
+ 
+             def _compile_slice(item):
+                 rel_path, sp = item
+-                out = subprocess.check_output(
+-                    [str(worker), str(sp), '--cache-dir', str(out_cache), '--fs-desc-set-1'],
+-                    text=True, env=clean_env,
+-                )
++                cmd = [str(worker), str(sp), '--cache-dir', str(out_cache), '--fs-desc-set-1']
++                if air_chip:
++                    cmd += ['--chip', air_chip]
++                out = subprocess.check_output(cmd, text=True, env=clean_env)
+                 lines = [ln for ln in out.strip().splitlines() if ln.strip().startswith('{')]
+                 require(bool(lines), f'nm_air_precompile emitted no JSON summary for {rel_path}')
+                 return rel_path, json.loads(lines[-1])
+@@ -674,6 +677,7 @@ def ensure_desktop_seed_air_cache_tar(source: Path, mesa_src: Path, mesa_host: P
+ 
+             summary_doc = {
+                 'seed_key': seed_key,
++                'air_chip': air_chip or 'default',
+                 'mesa_commit': EXPECTED_MESA_COMMIT,
+                 'unique_mtlb_slices': len(work_items),
+                 'nmir3_entries': len(nmir3_files),
+@@ -868,7 +872,8 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
+                  rust_crate: str, work: Path, dry_run: bool, air_cache_tar: Path | None = None,
+                  debug: bool = False, os_root: Path | None = None, no_seed_cache: bool = False,
+                  mesa_host: Path = DEFAULT_MESA_HOST, pagesize: int = DEFAULT_PAGESIZE,
+-                 target: str = DEFAULT_TARGET, ios_air_cache: bool = False):
++                 target: str = DEFAULT_TARGET, ios_air_cache: bool = False,
++                 air_chip: str | None = None):
+     require(pagesize in (4096, 16384), f'pagesize must be 4096 or 16384, got {pagesize}')
+     require(target in TARGET_CONFIG, f'target must be one of {sorted(TARGET_CONFIG)}, got {target}')
+     tcfg = TARGET_CONFIG[target]
+@@ -1093,7 +1098,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
+     if effective_air_tar is None and not no_seed_cache:
+         if tcfg['macos']:
+             effective_air_tar = ensure_desktop_seed_air_cache_tar(
+-                source, mesa_src, mesa_host, tools, os_root)
++                source, mesa_src, mesa_host, tools, os_root, air_chip=air_chip)
+         elif ios_air_cache:
+             host_tools = {
+                 'sdk': capture(['xcrun', '--sdk', 'macosx', '--show-sdk-path']),
+@@ -1104,7 +1109,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
+                 source, mesa_src, mesa_host, host_tools, os_root,
+                 seed_cache_dir=DEFAULT_IOS_SEED_CACHE_DIR,
+                 framework_relpaths=CORE_IOS_FRAMEWORK_RELPATHS,
+-                require_explicit_os_root=True)
++                require_explicit_os_root=True, air_chip=air_chip)
+ 
+     air_cache_entries = 0
+     air_cache_tar_sha256 = None
+@@ -1150,7 +1155,8 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
+         'objc_msgsend_stubs': hygiene['objc_msgsend_stubs'],
+         'cxx_objc_personality_imports': hygiene['cxx_objc_personality_imports'],
+         'air_cache_entries': air_cache_entries,
+         'air_cache_tar_sha256': air_cache_tar_sha256,
++        'air_chip': air_chip,
+         'page_size': pagesize,
+     }
+     (res_dir / 'gpu-build.json').write_text(json.dumps(gpu_build, indent=2) + '\n')
+@@ -1188,6 +1194,8 @@ def main():
+                         help='Skip automatic macOS 27 desktop .nmir3 seed cache generation')
+     parser.add_argument('--ios-air-cache', action='store_true',
+                         help='Opt-in: precompile iOS 27 .nmir3 air-cache from --os-root when --target ios27 (default: off)')
++    parser.add_argument('--air-chip', default=None,
++                        help='Optional Adreno chip ID passed to nm_air_precompile --chip (e.g. 0x07030002 for A730v3)')
+     parser.add_argument('--debug', action='store_true',
+                         help='Build with -O2 -g debug flags instead of Switch release hardening (-O3 -fno-exceptions)')
+     parser.add_argument('--mesa-arm64e', type=Path, default=None,
+@@ -1235,7 +1243,8 @@ def main():
+         mesa_host=args.mesa_host.expanduser().resolve(),
+         pagesize=args.pagesize,
+         target=args.target,
+         ios_air_cache=args.ios_air_cache,
++        air_chip=args.air_chip,
+     )
+ 
+ 
