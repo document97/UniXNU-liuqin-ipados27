@@ -234,7 +234,6 @@ kernel_args = [
   "gpu-addon=1",
   "appsync=1",
   "ci-mps=0",
-  "log=0",
   "build-tag=liuqin-b95",
   "usb=1",
   "adsp=2",
@@ -254,7 +253,6 @@ kernel_args = [
   "disable-watchdogd=1",
   "lite=1",
   "platform-sleep=1",
-  "gpu-prime=0",
 ]
 
 [payload.runtime]
