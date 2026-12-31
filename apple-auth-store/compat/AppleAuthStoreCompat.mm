@@ -17812,16 +17812,16 @@ rw_schedule_appstored_checkmark_recovery(id taskObj, id sheetObj, const char *fr
 		}
 	}
 	uint64_t seq = rw_pending_sheet_arm((__bridge void *)taskObj, (__bridge void *)sheetObj);
-	__weak id weakTask = taskObj;
-	__weak id weakSheet = sheetObj;
+	id strongTask = taskObj;
+	id strongSheet = sheetObj;
 	const char *selCopy = fromSel ? fromSel : "?";
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(850LL * NSEC_PER_MSEC)),
 	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		if (!rw_pending_sheet_is_pending(seq)) {
 			return;
 		}
-		id task = weakTask;
-		id sheet = weakSheet;
+		id task = strongTask;
+		id sheet = strongSheet;
 		if (task == nil && sheet == nil) {
 			return;
 		}
@@ -17829,8 +17829,8 @@ rw_schedule_appstored_checkmark_recovery(id taskObj, id sheetObj, const char *fr
 			if (!rw_pending_sheet_claim_recovery(seq)) {
 				return;
 			}
-			id t = weakTask;
-			id s = weakSheet;
+			id t = strongTask;
+			id s = strongSheet;
 			id xpcClient = rw_get_last_xpc_client();
 			SEL xpcFinSel = __atomic_load_n(&g_xpc_client_did_finish_sel, __ATOMIC_ACQUIRE);
 			unsigned int xpcFinNargs = __atomic_load_n(&g_xpc_client_did_finish_nargs, __ATOMIC_ACQUIRE);
@@ -17944,16 +17944,25 @@ rw_arm_checkmark_on_auth_result(id res, id taskObj, id sheetObj, const char *sna
 {
 	SEL finSel = sel_registerName("addFinishBlock:");
 	if (res != nil && [res respondsToSelector:finSel]) {
-		__weak id wt = taskObj;
-		__weak id ws = sheetObj;
+		id st = taskObj;
+		id ss = sheetObj;
 		const char *sc = sname ? sname : "auth_promise";
+		__block int32_t armed = 0;
 		void (^blk)(id, id) = ^(id r, id err) {
 			(void)r;
-			if (err == nil) {
-				rw_schedule_appstored_checkmark_recovery(wt, ws, sc);
+			(void)err;
+			if (__atomic_exchange_n(&armed, 1, __ATOMIC_ACQ_REL) == 0) {
+				rw_schedule_appstored_checkmark_recovery(st, ss, sc);
 			}
 		};
 		((void (*)(id, SEL, id))objc_msgSend)(res, finSel, blk);
+		/* Safety net: if the auth promise never invokes its finish block, recover after 4 s. */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4000LL * NSEC_PER_MSEC)),
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (__atomic_exchange_n(&armed, 1, __ATOMIC_ACQ_REL) == 0) {
+				rw_schedule_appstored_checkmark_recovery(st, ss, "auth_promise_timeout");
+			}
+		});
 	} else {
 		rw_schedule_appstored_checkmark_recovery(taskObj, sheetObj, sname);
 	}

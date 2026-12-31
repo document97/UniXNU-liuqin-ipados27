@@ -29,7 +29,7 @@ static const char lite_jobs[]=
  // keep com.apple.thermalmonitord and com.apple.lskdd enabled so SystemConfiguration/IOKit quiesce and Settings/Wi-Fi stay healthy.
  "com.apple.filesystems.fskitd,com.apple.aonsensed,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
- "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
+ "com.apple.findmy.findmybeaconingd,com.apple.financed,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"
  // Crash or respawn loops seen on hardware (int-176): fairplayd.A2 is KeepAlive and exits at once (22 launches in 6 minutes),
  // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves

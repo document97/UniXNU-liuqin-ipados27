@@ -133,15 +133,6 @@ index a9a4b4c..9a3df23 100644
  bool hw_vsc_disabled(uint32_t chip_id) {
      // Explicit override: NATIVE_METAL_DISABLE_HW_VSC=0 enables HW-VSC on any chip;
      // any other non-empty value disables it. Default: enabled on Adreno 750,
-@@ -1555,7 +1559,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
-         return e && e[0] != '\0' && e[0] != '0';
-     }();
-     const bool a740_ubwc_uche_ok =
--        (limits.chip_id == NM_ADRENO740_CHIP_ID) && !sDisableUbwcUcheCoherent;
-+        is_a730_or_a740(limits.chip_id) && !sDisableUbwcUcheCoherent;
-     const uint32_t lrz_active_slots =
-         std::min<uint32_t>(nm_pm4_lrz_active_slots(limits.chip_id), NM_PM4_LRZ_MAX_SLOTS);
-     const uint32_t vsc_min_bo_bytes =
 @@ -2445,7 +2449,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                      f.tile_reset_mask |= NM_DYN_RESET_FS_PREFETCH;
                      continue;

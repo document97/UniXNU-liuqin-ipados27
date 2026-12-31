@@ -86,7 +86,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	/* One-time purge of stale on-disk icon caches (e.g. transparent 56 px Settings icons
 +	 * rendered on earlier boots before NativeMetal V2 + FORCE_SOFTWARE_RENDERER=0). */
 +	{
-+		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-3";
++		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-4";
 +		static const char *const ic_roots[] = {
 +			"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
 +			"/private/var/mobile/Library/Caches/com.apple.IconsCache",

@@ -2701,6 +2701,19 @@ bool NativeUfsBlock::start (IOService *provider)
   }
   OSSafeReleaseNULL (medium);
   OSSafeReleaseNULL (characteristics);
+  // SpaceAttribution (SAVolumeSizer, iPadOS 27) sizes a volume only when its block storage device
+  // publishes Protocol Characteristics with Physical Interconnect Location = Internal.
+  OSDictionary *proto = OSDictionary::withCapacity (2);
+  OSString *interconnect = OSString::withCString ("Apple Fabric");
+  OSString *location = OSString::withCString (kIOPropertyInternalKey);
+  if (proto && interconnect && location &&
+      proto->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+      proto->setObject (kIOPropertyPhysicalInterconnectLocationKey, location)) {
+    setProperty (kIOPropertyProtocolCharacteristicsKey, proto);
+  }
+  OSSafeReleaseNULL (location);
+  OSSafeReleaseNULL (interconnect);
+  OSSafeReleaseNULL (proto);
   online = true;
   registerService ();
   return true;

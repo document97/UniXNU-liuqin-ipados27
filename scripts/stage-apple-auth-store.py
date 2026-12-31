@@ -166,13 +166,18 @@ def main() -> None:
         launch_daemons['/System/Library/LaunchDaemons/org.unixnu.anisetted.plist'] = plistlib.loads(job_plist.read_bytes())
         sapd_plist = AAS_ROOT / 'sapd/org.unixnu.sapd.plist'
         launch_daemons['/System/Library/LaunchDaemons/org.unixnu.sapd.plist'] = plistlib.loads(sapd_plist.read_bytes())
-        # Sync iconservicesagent Metal IconRendering env even when reusing cached runtime gpuaddon.bin.
+        # Force software renderer for iconservicesagent (prevents transparent 56 px Settings icons on A730).
         icon_key = '/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesagent.plist'
         icon_job = merged.get('LaunchDaemons', {}).get(icon_key)
         if isinstance(icon_job, dict):
             icon_env = icon_job.setdefault('EnvironmentVariables', {})
-            icon_env['FORCE_SOFTWARE_RENDERER'] = '0'
+            icon_env['FORCE_SOFTWARE_RENDERER'] = '1'
             icon_env['CI_ENABLE_METAL_GPU'] = '0'
+        # Allow spaceattributiond to load without ADT /filesystems/e-apfs so iPad Storage category sizing runs.
+        sa_key = '/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist'
+        sa_job = merged.get('LaunchDaemons', {}).get(sa_key)
+        if isinstance(sa_job, dict) and '_LimitLoadToDeviceTree' in sa_job:
+            sa_job.pop('_LimitLoadToDeviceTree', None)
         # Prevent mid-purchase Jetsam highwater kills on appstored when present in launchd.plist.
         appstored_key = '/System/Library/LaunchDaemons/com.apple.appstored.plist'
         appstored_job = merged.get('LaunchDaemons', {}).get(appstored_key)

@@ -179,7 +179,7 @@ index a5325e9..8109159 100644
  	return 0;
  }
  
-@@ -13523,3 +13559,166 @@ native_union_identity(mount_t mp)
+@@ -13523,3 +13559,174 @@ native_union_identity(mount_t mp)
  	}
  	return mp;
  }
@@ -282,6 +282,14 @@ index a5325e9..8109159 100644
 +{
 +	mount_t top, dmp = NULL, scan;
 +
++#ifdef VOL_CAP_FMT_CLONE_MAPPING
++	if (vap != NULL && native_is_owner_data_mount(mp) &&
++	    VFSATTR_IS_ACTIVE(vap, f_capabilities) &&
++	    VFSATTR_IS_SUPPORTED(vap, f_capabilities)) {
++		vap->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CLONE_MAPPING;
++		vap->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_CLONE_MAPPING;
++	}
++#endif
 +	if (vap == NULL || !native_is_owner_system_root(mp) ||
 +	    !(VFSATTR_IS_ACTIVE(vap, f_blocks) || VFSATTR_IS_ACTIVE(vap, f_bfree) ||
 +	    VFSATTR_IS_ACTIVE(vap, f_bavail) || VFSATTR_IS_ACTIVE(vap, f_bused))) {

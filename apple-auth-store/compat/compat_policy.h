@@ -540,6 +540,8 @@ rw_proc_is_icloud_kc_only(const char *proc)
 		"fileproviderd",
 		"identityservicesd",
 		"Passwords",
+		"SafariViewService",
+		"AuthenticationServicesUI",
 	};
 	if (proc == NULL || proc[0] == '\0') {
 		return false;
