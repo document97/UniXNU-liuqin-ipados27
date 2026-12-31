@@ -3640,6 +3640,102 @@ fuxi_raise_jetsam_limit(void)
                  rc7, rc6, errno);
 }
 
+static void
+liuqin_sigterm_by_comm_prefix(const char *prefix)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) {
+        return;
+    }
+    len += len / 4 + sizeof(struct kinfo_proc) * 8;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) {
+        return;
+    }
+    if (sysctl(mib, 4, procs, &len, NULL, 0) == 0) {
+        size_t count = len / sizeof(struct kinfo_proc);
+        size_t plen = strlen(prefix);
+        pid_t self_pid = getpid();
+        for (size_t i = 0; i < count; i++) {
+            pid_t pid = procs[i].kp_proc.p_pid;
+            if (pid <= 1 || pid == self_pid) {
+                continue;
+            }
+            if (strncmp(procs[i].kp_proc.p_comm, prefix, plen) == 0) {
+                (void)kill(pid, SIGTERM);
+            }
+        }
+    }
+    free(procs);
+}
+
+static void
+liuqin_one_shot_cache_housekeeping(void)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *stateDir = @"/private/var/db/unixnu";
+    NSString *markerPath = [stateDir stringByAppendingPathComponent:@"b98-housekeep-v1"];
+    if ([fm fileExistsAtPath:markerPath]) {
+        return;
+    }
+    (void)[fm createDirectoryAtPath:stateDir
+        withIntermediateDirectories:YES
+                         attributes:nil
+                              error:nil];
+
+    NSArray<NSString *> *directTargets = @[
+        @"/Library/Caches/com.apple.iconservices.store",
+        @"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
+        @"/private/var/MobileSoftwareUpdate/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdate",
+        @"/private/var/MobileSoftwareUpdate/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdateDocumentation",
+        @"/private/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist",
+    ];
+    for (NSString *path in directTargets) {
+        if ([fm fileExistsAtPath:path]) {
+            (void)[fm removeItemAtPath:path error:nil];
+        }
+    }
+
+    NSString *foldersRoot = @"/private/var/folders";
+    NSArray<NSString *> *buckets = [fm contentsOfDirectoryAtPath:foldersRoot error:nil];
+    for (NSString *bucket in buckets) {
+        if ([bucket isEqualToString:@"zz"]) {
+            continue;
+        }
+        NSString *bucketPath = [foldersRoot stringByAppendingPathComponent:bucket];
+        NSDictionary *bAttrs = [fm attributesOfItemAtPath:bucketPath error:nil];
+        if (![[bAttrs fileType] isEqualToString:NSFileTypeDirectory]) {
+            continue;
+        }
+        NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:bucketPath error:nil];
+        for (NSString *sub in subs) {
+            NSString *subPath = [bucketPath stringByAppendingPathComponent:sub];
+            NSDictionary *sAttrs = [fm attributesOfItemAtPath:subPath error:nil];
+            if (![[sAttrs fileType] isEqualToString:NSFileTypeDirectory]) {
+                continue;
+            }
+            NSString *cDir = [subPath stringByAppendingPathComponent:@"C"];
+            for (NSString *leaf in @[ @"com.apple.iconservices", @"com.apple.iconservices.store" ]) {
+                NSString *target = [cDir stringByAppendingPathComponent:leaf];
+                if ([fm fileExistsAtPath:target]) {
+                    (void)[fm removeItemAtPath:target error:nil];
+                }
+            }
+        }
+    }
+
+    liuqin_sigterm_by_comm_prefix("iconservicesd");
+    liuqin_sigterm_by_comm_prefix("iconservicesage");
+    liuqin_sigterm_by_comm_prefix("softwareupdates");
+
+    [@"b98-housekeep-v1\n" writeToFile:markerPath
+                            atomically:YES
+                              encoding:NSUTF8StringEncoding
+                                 error:nil];
+    os_log_error(g_log, "unixnu-anisetted: completed one-shot b98 icon & softwareupdate cache reset");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3667,6 +3763,7 @@ main(int argc, char **argv)
     }
 
     @autoreleasepool {
+        liuqin_one_shot_cache_housekeeping();
         pthread_mutex_lock(&g_state.mu);
         g_state.load_from_disk_locked();
         pthread_mutex_unlock(&g_state.mu);

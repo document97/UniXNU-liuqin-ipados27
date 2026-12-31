@@ -147,14 +147,19 @@ index a5325e9..8109159 100644
  			}
  			sfs->f_files = (user32_long_t)sp->f_files;
  			sfs->f_ffree = (user32_long_t)sp->f_ffree;
-@@ -7650,6 +7661,31 @@ vfs_update_vfsstat(mount_t mp, vfs_context_t ctx, __unused int eventtype)
+@@ -7650,6 +7661,45 @@ vfs_update_vfsstat(mount_t mp, vfs_context_t ctx, __unused int eventtype)
  		mp->mnt_vfsstat.f_fssubtype = va.f_fssubtype;
  	}
  
 +	extern bool native_is_owner_system_root(mount_t mp);
 +	extern bool native_is_owner_data_mount(mount_t scan);
++	extern void native_owner_ios_data_device_traits(const char *data_mntfrom);
 +	if (native_is_owner_system_root(mp)) {
++		static volatile int data_traits_done = 0;
++		char data_mntfrom[64];
++		bool call_traits = false;
 +		mount_t dmp = NULL, scan;
++		data_mntfrom[0] = '\0';
 +		mount_list_lock();
 +		TAILQ_FOREACH(scan, &mountlist, mnt_list) {
 +			if (native_is_owner_data_mount(scan)) {
@@ -169,7 +174,16 @@ index a5325e9..8109159 100644
 +			if (dmp != mp && vfs_busy(dmp, LK_NOWAIT) == 0) {
 +				mount_iterdrop(dmp);
 +				(void)vfs_update_vfsstat(dmp, ctx, VFS_KERNEL_EVENT);
++				if (__atomic_load_n(&data_traits_done, __ATOMIC_ACQUIRE) == 0 &&
++				    dmp->mnt_vfsstat.f_mntfromname[0] != '\0' &&
++				    __atomic_exchange_n(&data_traits_done, 1, __ATOMIC_ACQ_REL) == 0) {
++					strlcpy(data_mntfrom, dmp->mnt_vfsstat.f_mntfromname, sizeof(data_mntfrom));
++					call_traits = true;
++				}
 +				vfs_unbusy(dmp);
++				if (call_traits) {
++					native_owner_ios_data_device_traits(data_mntfrom);
++				}
 +			} else {
 +				mount_iterdrop(dmp);
 +			}
@@ -179,7 +193,7 @@ index a5325e9..8109159 100644
  	return 0;
  }
  
-@@ -13523,3 +13559,174 @@ native_union_identity(mount_t mp)
+@@ -13523,3 +13573,174 @@ native_union_identity(mount_t mp)
  	}
  	return mp;
  }
@@ -457,3 +471,83 @@ index da92e9e..77beea0 100644
  		}
  		sfs.f_files = (user32_long_t)sfsp->f_files;
  		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2b49e3c..c4b29f1 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1943,3 +1943,75 @@ IOVnodeGetEntitlement(vnode_t vnode, int64_t off, const char *entitlement)
+ 	}
+ 	return value;
+ }
++
++/*
++ * Stamp Internal + Solid State + EmbeddedDeviceTypeRoot on the /private/var Data
++ * volume's ancestor IOBlockStorageDevice (NativeRamBlock) so SpaceAttribution
++ * (SAVolumeSizer) and softwareupdateservicesd recognize it as internal root storage.
++ */
++extern "C" void
++native_owner_ios_data_device_traits(const char *data_mntfrom)
++{
++	if (data_mntfrom == NULL || data_mntfrom[0] == '\0') {
++		return;
++	}
++	const char *bsd = strncmp(data_mntfrom, "/dev/", 5) == 0 ? data_mntfrom + 5 : data_mntfrom;
++	if (bsd[0] == '\0') {
++		return;
++	}
++	OSDictionary *matching = IOBSDNameMatching(bsd);
++	if (matching == NULL) {
++		return;
++	}
++	IOService *vol = NULL;
++	OSIterator *iter = IOService::getMatchingServices(matching);
++	matching->release();
++	if (iter != NULL) {
++		while (OSObject *obj = iter->getNextObject()) {
++			IOService *svc = OSDynamicCast(IOService, obj);
++			if (svc != NULL && svc->metaCast("AppleAPFSVolume") != NULL) {
++				svc->retain();
++				vol = svc;
++				break;
++			}
++		}
++		iter->release();
++	}
++	if (vol == NULL) {
++		return;
++	}
++	for (IORegistryEntry *cur = vol->getParentEntry(gIOServicePlane);
++	    cur != NULL; cur = cur->getParentEntry(gIOServicePlane)) {
++		if (cur->metaCast("IOBlockStorageDevice") == NULL) {
++			continue;
++		}
++		if (cur->getProperty("Protocol Characteristics") == NULL) {
++			OSDictionary *proto = OSDictionary::withCapacity(2);
++			OSString *loc = OSString::withCString("Internal");
++			OSString *ic = OSString::withCString("Apple Fabric");
++			if (proto != NULL && loc != NULL && ic != NULL &&
++			    proto->setObject("Physical Interconnect Location", loc) &&
++			    proto->setObject("Physical Interconnect", ic)) {
++				cur->setProperty("Protocol Characteristics", proto);
++			}
++			OSSafeReleaseNULL(ic);
++			OSSafeReleaseNULL(loc);
++			OSSafeReleaseNULL(proto);
++		}
++		if (cur->getProperty("Device Characteristics") == NULL) {
++			OSDictionary *chars = OSDictionary::withCapacity(1);
++			OSString *med = OSString::withCString("Solid State");
++			if (chars != NULL && med != NULL &&
++			    chars->setObject("Medium Type", med)) {
++				cur->setProperty("Device Characteristics", chars);
++			}
++			OSSafeReleaseNULL(med);
++			OSSafeReleaseNULL(chars);
++		}
++		if (cur->getProperty("EmbeddedDeviceTypeRoot") == NULL) {
++			cur->setProperty("EmbeddedDeviceTypeRoot", kOSBooleanTrue);
++		}
++		break;
++	}
++	vol->release();
++}
