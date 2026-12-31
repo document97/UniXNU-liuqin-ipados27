@@ -2714,7 +2714,7 @@ bool NativeUfsBlock::start (IOService *provider)
   OSSafeReleaseNULL (location);
   OSSafeReleaseNULL (interconnect);
   OSSafeReleaseNULL (proto);
-  setProperty ("EmbeddedDeviceTypeRoot", kOSBooleanTrue);
+  setProperty ("EmbeddedDeviceTypeRoot", true);
   online = true;
   registerService ();
   return true;

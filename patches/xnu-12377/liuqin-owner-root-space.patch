@@ -155,7 +155,7 @@ index a5325e9..8109159 100644
 +	extern bool native_is_owner_data_mount(mount_t scan);
 +	extern void native_owner_ios_data_device_traits(const char *data_mntfrom);
 +	if (native_is_owner_system_root(mp)) {
-+		static volatile int data_traits_done = 0;
++		static int data_traits_done = 0;
 +		char data_mntfrom[64];
 +		bool call_traits = false;
 +		mount_t dmp = NULL, scan;
@@ -545,7 +545,7 @@ index 2b49e3c..c4b29f1 100644
 +			OSSafeReleaseNULL(chars);
 +		}
 +		if (cur->getProperty("EmbeddedDeviceTypeRoot") == NULL) {
-+			cur->setProperty("EmbeddedDeviceTypeRoot", kOSBooleanTrue);
++			cur->setProperty("EmbeddedDeviceTypeRoot", true);
 +		}
 +		break;
 +	}
