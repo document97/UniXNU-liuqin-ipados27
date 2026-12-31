@@ -790,8 +790,8 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             if (dw && t >= dw) {
                 uint64_t dw_age = 0;
                 absolutetime_to_nanoseconds(t - dw, &dw_age);
-                if (dw_age < 200000000ull && want < 6u) {
-                    want = 6u; // 515 MHz display-wait responsiveness floor
+                if (dw_age < 50000000ull && want < 4u) {
+                    want = 4u; // 364 MHz short display-wait floor (avoids pinning 120 Hz idle/UI at 515 MHz)
                 }
             }
             if (want < floor) want = floor;

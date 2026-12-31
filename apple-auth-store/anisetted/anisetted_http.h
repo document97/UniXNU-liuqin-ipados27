@@ -766,9 +766,9 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 #define RW_FPDEC_BIN_DEFAULT         "/usr/libexec/unixnu-fpdec"
 #define RW_FPDEC_LDID_DEFAULT        "/usr/lib/libunixnu-ldid.dylib"
 #define RW_FPDEC_LOG_PATH_DEFAULT    "/private/var/log/unixnu-fpdec.log"
-#define RW_FPDEC_DEBOUNCE_MS         1500u
-#define RW_FPDEC_MAX_DEBOUNCE_MS     10000u
-#define RW_FPDEC_COOLDOWN_MS         3000u
+#define RW_FPDEC_DEBOUNCE_MS         5000u
+#define RW_FPDEC_MAX_DEBOUNCE_MS     20000u
+#define RW_FPDEC_COOLDOWN_MS         30000u
 #define RW_FPDEC_LOG_MAX_BYTES       65536u
 #define RW_FPDEC_LOG_TAIL_KEEP_BYTES 32768u
 #define RW_FPDEC_MAX_STDOUT_BYTES    32768u

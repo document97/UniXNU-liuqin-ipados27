@@ -1,0 +1,74 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -6031,14 +6031,14 @@
+                             //   CCU_CLEAN_COLOR and only 1x tile load + 1x tile store (~6x less DRAM BW).
+                             const bool a750_linear_fb_candidate =
+                                 !sDisableA750LinearFbGmem &&
+-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
++                                (limits.chip_id == NM_ADRENO750_CHIP_ID || limits.chip_id == NM_ADRENO730V3_CHIP_ID) &&
+                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
+                                 !rp.has_depth_stencil &&
+                                 (rp.color_count == 1u) &&
+                                 (rp.colors[0].layout == NM_LAYOUT_LINEAR) &&
+                                 fb_has_loaded_color &&
+                                 (fb_rp_pixels >= 2000000ULL) &&
+-                                (gmem_active_tiles <= 12u) &&
++                                (gmem_active_tiles <= (limits.chip_id == NM_ADRENO730V3_CHIP_ID ? 16u : 12u)) &&
+                                 (fb_fetch_barrier_count >= 1u) &&
+                                 (pass_draw_count <= 32u);
+                             bool a750_linear_heavy_fb_keep_gmem = false;
+@@ -6066,7 +6066,7 @@
+                             // the full surface, turning 35-79 draw passes into 35-73ms!).
+                             const bool a750_vsc_fb_keep_gmem =
+                                 !sDisableA750FbVsc &&
+-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
++                                (limits.chip_id == NM_ADRENO750_CHIP_ID || limits.chip_id == NM_ADRENO730V3_CHIP_ID) &&
+                                 vsc_pipes_ok &&
+                                 !has_general_midpass_barrier &&
+                                 (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3541,6 +3541,41 @@
+     }
+ }
+ #endif
++#if !TARGET_OS_OSX
++// Guard -[CAMetalLayer setPixelFormat:] on iOS/iPadOS against unsupported wide-color/XR10/HDR
++// or invalid pixel formats (e.g. Weather.app CLKUIMetalQuadView / NUNIAstronomyVistaView
++// throwing NSInvalidArgumentException when requesting XR10/extended formats on sRGB BGRA8 scanout).
++__attribute__((constructor))
++static void nm_v2_install_ios_metal_layer_pixel_format_guard(void) {
++    @autoreleasepool {
++        Class metalLayerCls = objc_getClass("CAMetalLayer");
++        if (!metalLayerCls) return;
++        static SEL setPfSel = sel_registerName("setPixelFormat:");
++        Method mSetPf = class_getInstanceMethod(metalLayerCls, setPfSel);
++        if (!mSetPf) return;
++        static void (*origSetPf)(id, SEL, MTLPixelFormat) =
++            reinterpret_cast<void (*)(id, SEL, MTLPixelFormat)>(method_getImplementation(mSetPf));
++        static uint32_t sLoggedCount = 0u;
++        method_setImplementation(mSetPf, imp_implementationWithBlock(^void(id selfObj, MTLPixelFormat pf) {
++            if (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB) {
++                const NSUInteger raw = static_cast<NSUInteger>(pf);
++                const MTLPixelFormat fallback =
++                    (raw == 71u || raw == 553u || raw == 555u)
++                        ? MTLPixelFormatBGRA8Unorm_sRGB
++                        : MTLPixelFormatBGRA8Unorm;
++                if (__atomic_fetch_add(&sLoggedCount, 1u, __ATOMIC_RELAXED) < 8u) {
++                    os_log_error(OS_LOG_DEFAULT,
++                                 "NativeAdrenoMetalV2: CAMetalLayer setPixelFormat:%lu remapped to %lu",
++                                 static_cast<unsigned long>(raw),
++                                 static_cast<unsigned long>(fallback));
++                }
++                pf = fallback;
++            }
++            origSetPf(selfObj, setPfSel, pf);
++        }));
++    }
++}
++#endif
+ #if TARGET_OS_OSX
+ static inline uint64_t nm_v2_physical_memory_bytes(void) {
+     static uint64_t sPhys = 0ULL;

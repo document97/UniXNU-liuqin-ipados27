@@ -811,6 +811,8 @@ struct SapService {
     uint64_t hw_g = 0;
     uint64_t sap_ctx = 0;
     int64_t  sap_established_ms = 0;
+    int64_t  fail_backoff_until_ms = 0;
+    uint32_t consecutive_failures = 0;
     std::vector<uint8_t> cached_cert;
 
     uint64_t signed_count = 0;
@@ -1101,6 +1103,10 @@ struct SapService {
     bool sign_bytes(const uint8_t *data, size_t len, std::vector<uint8_t> &sig_out) {
         sig_out.clear();
         pthread_mutex_lock(&mu);
+        if (sap_ctx == 0 && monotonic_ms() < fail_backoff_until_ms) {
+            pthread_mutex_unlock(&mu);
+            return false;
+        }
         bool ok = false;
         for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
             if (!ensure_sap_session_locked()) break;
@@ -1140,6 +1146,13 @@ struct SapService {
                              attempt, rc, sig_len);
                 teardown_sap_locked();
             }
+        }
+        if (ok) {
+            consecutive_failures = 0;
+            fail_backoff_until_ms = 0;
+        } else {
+            if (consecutive_failures < 5u) consecutive_failures++;
+            fail_backoff_until_ms = monotonic_ms() + (15000LL << (consecutive_failures - 1u));
         }
         pthread_mutex_unlock(&mu);
         return ok;
@@ -1226,6 +1239,8 @@ struct NacService {
     fuxi_nac_engine_t *engine = nullptr;
     uint64_t nac_ctx = 0;
     int64_t  nac_established_ms = 0;
+    int64_t  fail_backoff_until_ms = 0;
+    uint32_t consecutive_failures = 0;
     std::vector<uint8_t> cached_cert;
     std::string client_info;
     std::string loaded_state_sig;
@@ -1730,6 +1745,10 @@ struct NacService {
     bool sign_bytes(const uint8_t *data, size_t len, std::vector<uint8_t> &sig_out) {
         sig_out.clear();
         pthread_mutex_lock(&mu);
+        if (nac_ctx == 0 && monotonic_ms() < fail_backoff_until_ms) {
+            pthread_mutex_unlock(&mu);
+            return false;
+        }
         bool ok = false;
         for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
             if (!ensure_session_locked()) break;
@@ -1753,6 +1772,13 @@ struct NacService {
                 teardown_session_locked();
                 cached_cert.clear();
             }
+        }
+        if (ok) {
+            consecutive_failures = 0;
+            fail_backoff_until_ms = 0;
+        } else {
+            if (consecutive_failures < 5u) consecutive_failures++;
+            fail_backoff_until_ms = monotonic_ms() + (15000LL << (consecutive_failures - 1u));
         }
         pthread_mutex_unlock(&mu);
         return ok;

@@ -2190,7 +2190,12 @@ struct UnixnuFpdecWatcher {
     size_t sync_armed_marker(void) {
         size_t creds = fuxi_fpdec_count_creds(cred_dir.c_str());
         std::string marker = apps_root + "/" + RW_FPDEC_ARMED_MARKER_NAME;
+        struct stat cur_st;
+        bool exists = (lstat(marker.c_str(), &cur_st) == 0);
         if (creds > 0u) {
+            if (exists && S_ISREG(cur_st.st_mode) && cur_st.st_size == 2) {
+                return creds;
+            }
             int fd = open(marker.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (fd >= 0) {
                 struct stat st;
@@ -2202,7 +2207,7 @@ struct UnixnuFpdecWatcher {
                 }
                 close(fd);
             }
-        } else {
+        } else if (exists) {
             (void)unlink(marker.c_str());
         }
         return creds;
@@ -2367,8 +2372,9 @@ struct UnixnuFpdecWatcher {
             }
             if (n == 0) continue;
             int64_t ev_now_ms = fuxi_monotonic_ms();
+            bool need_backoff = false;
             for (int i = 0; i < n; i++) {
-                if ((evs[i].flags & EV_ERROR) != 0u) continue;
+                if ((evs[i].flags & EV_ERROR) != 0u) { need_backoff = true; continue; }
                 if (evs[i].filter == EVFILT_USER) continue;
                 if (evs[i].filter == EVFILT_VNODE) {
                     if ((evs[i].fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0u) {
@@ -2376,10 +2382,12 @@ struct UnixnuFpdecWatcher {
                             if (cred_fd >= 0) close(cred_fd);
                             ensure_cred_dir();
                             cred_fd = open_evtonly_dir(cred_dir);
+                            if (cred_fd < 0) need_backoff = true;
                             register_vnode_watch(kq, cred_fd, (void *)1);
                         } else if (evs[i].udata == (void *)2) {
                             if (apps_fd >= 0) close(apps_fd);
                             apps_fd = open_evtonly_dir(apps_root);
+                            if (apps_fd < 0) need_backoff = true;
                             register_vnode_watch(kq, apps_fd, (void *)2);
                         }
                     }
@@ -2397,6 +2405,9 @@ struct UnixnuFpdecWatcher {
                     }
                     rw_fpdec_debounce_on_event(&deb, ev_now_ms);
                 }
+            }
+            if (need_backoff && !g_stop) {
+                usleep(200000);
             }
         }
 

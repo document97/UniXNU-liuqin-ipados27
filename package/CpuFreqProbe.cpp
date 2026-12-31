@@ -347,8 +347,9 @@ void governorThread(void *, wait_result_t) {
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
         if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
-            if (screenOff && gL3.voted != 0) {voteL3Min(); refreshRow();}
-            else if (!screenOff && gL3.voted <= 0) {voteL3(); refreshRow();}
+            const bool l3Idle = screenOff || (!boost && !framing && busy[0] < 200 && quiet[1] >= 12 && quiet[2] >= 12);
+            if (l3Idle && gL3.voted != 0) {voteL3Min(); refreshRow();}
+            else if (!l3Idle && gL3.voted <= 0) {voteL3(); refreshRow();}
         }
         IOLockUnlock(gLock);
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
@@ -387,7 +388,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 250, frameMs = 120, framePct = 40;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
