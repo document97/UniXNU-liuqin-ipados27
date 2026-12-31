@@ -523,7 +523,8 @@ hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long 
     }
 
     resolve_iosurface_syms();
-    if (!pIOSurfaceGetWidth || !pIOSurfaceGetHeight || !pIOSurfaceGetBytesPerRow ||
+    if (!pNativeBridgeMetalLibraryWithAir ||
+        !pIOSurfaceGetWidth || !pIOSurfaceGetHeight || !pIOSurfaceGetBytesPerRow ||
         !pIOSurfaceGetAllocSize || !pIOSurfaceGetBaseAddress || !pIOSurfaceGetPlaneCount) {
         return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
     }

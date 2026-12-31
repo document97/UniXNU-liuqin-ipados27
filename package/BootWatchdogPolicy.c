@@ -19,12 +19,12 @@ static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/>";
 // disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
 static const char policy_tail[]="</dict></plist>\n";
 // lite=1: jobs that only reach for the cellular modem, photo analysis, or telemetry and compete with SpringBoard for CPU/memory.
-// com.apple.locationd is disabled because on iPadOS 27 (24A446) it repeatedly crashes with EXC_ARM_PAC_FAIL in
-// libdispatch (_dispatch_lane_serial_drain), causing CoreLocation callers (AppStore, kgyouth, Widgets) to hang (0x8BADF00D).
+// com.apple.locationd is enabled for Wi-Fi BSSID positioning via WifiNet.cpp (paired with OS_ACTIVITY_MODE=off
+// in xpc/launchd.plist to avoid os_state deadlocks; opt-out via disable-jobs=com.apple.locationd if needed).
 // AppleAuthStore daemons (identityservicesd, familycircled, amsengagementd, adid, passd) are kept enabled so Apple ID,
 // iCloud, App Store, and Passbook/AuthKit flows work with libunixnu_apple_auth_store.dylib + unixnu-anisetted.
 static const char lite_jobs[]=
- "com.apple.CommCenter,com.apple.locationd,"
+ "com.apple.CommCenter,"
  // Live Build #7/8 tuning: disable fskitd (-536870911 loop) and aonsensed (no Apple AON hardware);
  // keep com.apple.thermalmonitord and com.apple.lskdd enabled so SystemConfiguration/IOKit quiesce and Settings/Wi-Fi stay healthy.
  "com.apple.filesystems.fskitd,com.apple.aonsensed,"

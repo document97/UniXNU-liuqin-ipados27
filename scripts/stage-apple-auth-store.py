@@ -115,6 +115,32 @@ def main() -> None:
     ], check=True)
     audio_sess_cdhash = cdhash_of(audio_sess_dylib)
 
+    # Build & sign hal/LiuqinSensorsHID.c into /usr/lib/LiuqinSensorsHID.dylib
+    # so backboardd gets virtual Apple Pencil (NT36532 240Hz stylus) and SLPI sensor HID bridges.
+    sensors_hid_src = DEVICE_ROOT / 'hal/LiuqinSensorsHID.c'
+    sensors_hid_dylib = compat_out / 'lib/LiuqinSensorsHID.dylib'
+    subprocess.run([
+        'xcrun', 'clang',
+        '-target', args.target,
+        '-isysroot', sdk,
+        '-dynamiclib', '-O2', '-g0', '-fblocks',
+        '-Wall', '-Wextra', '-Wno-deprecated-declarations', '-Wno-unused-parameter',
+        '-Wl,-not_for_dyld_shared_cache',
+        '-install_name', '/usr/lib/LiuqinSensorsHID.dylib',
+        str(sensors_hid_src),
+        '-framework', 'CoreFoundation',
+        '-lobjc',
+        '-o', str(sensors_hid_dylib),
+    ], check=True)
+    sensors_hid_dylib.chmod(0o755)
+    subprocess.run([
+        'codesign', '--force', '--sign', '-',
+        '--pagesize', str(args.pagesize),
+        '--identifier', 'org.unixnu.liuqin.sensors-hid',
+        str(sensors_hid_dylib),
+    ], check=True)
+    sensors_hid_cdhash = cdhash_of(sensors_hid_dylib)
+
     libexec_dir = work / 'libexec'
     libexec_dir.mkdir(parents=True, exist_ok=True)
     daemon = libexec_dir / 'unixnu-anisetted'
@@ -151,7 +177,7 @@ def main() -> None:
         '--output', str(fp_engines_dir),
     ], check=True)
 
-    cdhashes = [dylib_cdhash, audio_sess_cdhash, daemon_cdhash, sapd_cdhash]
+    cdhashes = [dylib_cdhash, audio_sess_cdhash, sensors_hid_cdhash, daemon_cdhash, sapd_cdhash]
     addon_pairs = [
         'apple-auth-store/lib', str(compat_out / 'lib'),
         'apple-auth-store/libexec', str(libexec_dir),
@@ -178,6 +204,14 @@ def main() -> None:
         sa_job = merged.get('LaunchDaemons', {}).get(sa_key)
         if isinstance(sa_job, dict) and '_LimitLoadToDeviceTree' in sa_job:
             sa_job.pop('_LimitLoadToDeviceTree', None)
+        # Prevent iOS/iPadOS 27 os_state AB-BA deadlock in locationd and cap respawn rate.
+        loc_key = '/System/Library/LaunchDaemons/com.apple.locationd.plist'
+        loc_job = merged.get('LaunchDaemons', {}).get(loc_key)
+        if isinstance(loc_job, dict):
+            loc_env = loc_job.setdefault('EnvironmentVariables', {})
+            loc_env['OS_ACTIVITY_MODE'] = 'off'
+            if not isinstance(loc_job.get('ThrottleInterval'), int) or loc_job['ThrottleInterval'] < 10:
+                loc_job['ThrottleInterval'] = 10
         # Prevent mid-purchase Jetsam highwater kills on appstored when present in launchd.plist.
         appstored_key = '/System/Library/LaunchDaemons/com.apple.appstored.plist'
         appstored_job = merged.get('LaunchDaemons', {}).get(appstored_key)
@@ -228,6 +262,7 @@ def main() -> None:
         'cdhashes': {
             'libunixnu_apple_auth_store.dylib': dylib_cdhash,
             'LiuqinAudioSession.dylib': audio_sess_cdhash,
+            'LiuqinSensorsHID.dylib': sensors_hid_cdhash,
             'unixnu-anisetted': daemon_cdhash,
             'unixnu-sapd': sapd_cdhash,
             **({'xpc/launchd.plist': launchd_cdhash} if launchd_cdhash else {}),

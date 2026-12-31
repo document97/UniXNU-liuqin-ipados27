@@ -6030,6 +6030,85 @@ static NSString *rw_anisette_configured_url(void);
 static void rw_dd_capture_purchase_bag(id bag);
 static void rw_dd_capture_purchase_account(id acct);
 
+/*
+ * App Store passwordless free downloads (setting=3 Never) and 15-minute repeat
+ * purchase grace window (setting=2 Sometimes / 900s).
+ */
+static int64_t g_last_purchase_auth_mono_sec = 0LL;
+static int32_t g_pwd_settings_sync_once = 0;
+
+static int64_t
+rw_purchase_mono_now_sec(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		return (int64_t)ts.tv_sec;
+	}
+	return 0LL;
+}
+
+static void
+rw_note_purchase_auth_ok(const char *src)
+{
+	int64_t now = rw_purchase_mono_now_sec();
+	if (now > 0LL) {
+		__atomic_store_n(&g_last_purchase_auth_mono_sec, now, __ATOMIC_RELEASE);
+		rw_log("unixnu_auth[%s]: 15-min purchase auth window armed (src=%s)\n",
+		    g_proc, src ? src : "?");
+	}
+}
+
+static bool
+rw_within_15min_auth_window(void)
+{
+	int64_t last = __atomic_load_n(&g_last_purchase_auth_mono_sec, __ATOMIC_ACQUIRE);
+	if (last <= 0LL) {
+		return false;
+	}
+	int64_t now = rw_purchase_mono_now_sec();
+	return (now >= last) && ((now - last) < 900LL);
+}
+
+static void
+rw_sync_password_settings_once(id acct, id bag)
+{
+	if (!g_is_appstored || acct == nil || bag == nil) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_pwd_settings_sync_once, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	Class taskCls = objc_getClass("AMSPasswordSettingsTask");
+	SEL initSel = sel_registerName("initWithFreeSetting:paidSetting:account:bag:");
+	SEL syncSel = sel_registerName("performSync");
+	if (taskCls == Nil || ![taskCls instancesRespondToSelector:initSel] ||
+	    ![taskCls instancesRespondToSelector:syncSel]) {
+		return;
+	}
+	id strongAcct = acct;
+	id strongBag = bag;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		id allocObj = ((id (*)(Class, SEL))objc_msgSend)(taskCls, sel_registerName("alloc"));
+		id task = allocObj != nil
+		    ? ((id (*)(id, SEL, NSUInteger, NSUInteger, id, id))objc_msgSend)(
+		          allocObj, initSel, (NSUInteger)3, (NSUInteger)2, strongAcct, strongBag)
+		    : nil;
+		if (task == nil) {
+			return;
+		}
+		id promise = ((id (*)(id, SEL))objc_msgSend)(task, syncSel);
+		SEL finSel = sel_registerName("addFinishBlock:");
+		if (promise != nil && [promise respondsToSelector:finSel]) {
+			void (^cb)(id, id) = ^(id res, id err) {
+				rw_log("unixnu_auth[appstored]: AMSPasswordSettingsTask(free=never,paid=15m) res=%d err=%ld\n",
+				    res != nil ? 1 : 0,
+				    [err isKindOfClass:[NSError class]] ? (long)[(NSError *)err code] : 0L);
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(promise, finSel, cb);
+		}
+	});
+}
+
 static id (*orig_ams_encode_purchase)(id, SEL);
 static id
 hook_ams_encode_purchase(id self, SEL _cmd)
@@ -6038,10 +6117,13 @@ hook_ams_encode_purchase(id self, SEL _cmd)
 	int is_free = -1;
 	int has_bp = 0;
 	int stripped_thin = 0;
+	id capBag = nil;
+	id capAcct = nil;
 	SEL bagSel = sel_registerName("bag");
 	if (g_is_appstored && self != nil && [self respondsToSelector:bagSel]) {
 		id bag = ((id (*)(id, SEL))objc_msgSend)(self, bagSel);
 		if (bag != nil) {
+			capBag = bag;
 			rw_dd_capture_purchase_bag(bag);
 		}
 	}
@@ -6054,12 +6136,22 @@ hook_ams_encode_purchase(id self, SEL _cmd)
 			id acctObj = ((id (*)(id, SEL))objc_msgSend)(info, acctSel);
 			has_acct = (acctObj != nil) ? 1 : 0;
 			if (acctObj != nil) {
+				capAcct = acctObj;
 				rw_dd_capture_purchase_account(acctObj);
 			}
+		}
+		if (g_is_appstored && capAcct != nil && capBag != nil) {
+			rw_sync_password_settings_once(capAcct, capBag);
 		}
 		SEL freeSel = sel_registerName("isFree");
 		if ([info respondsToSelector:freeSel]) {
 			is_free = ((BOOL (*)(id, SEL))objc_msgSend)(info, freeSel) ? 1 : 0;
+		}
+		if (is_free == 1 || rw_within_15min_auth_window()) {
+			SEL setAuthedSel = sel_registerName("setHasBeenAuthedForBuy:");
+			if ([info respondsToSelector:setAuthedSel]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(info, setAuthedSel, YES);
+			}
 		}
 		SEL bpSel = sel_registerName("buyParams");
 		if ([info respondsToSelector:bpSel]) {
@@ -17316,10 +17408,17 @@ static BOOL hook_ams_bio_action_acct(id self, SEL _cmd, NSInteger action, id acc
 static BOOL (*orig_ams_bio_action_type)(id, SEL, NSInteger);
 static BOOL hook_ams_bio_action_type(id self, SEL _cmd, NSInteger action) { (void)self; (void)_cmd; (void)action; return NO; }
 
+/*
+ * Password prompt policy: 3 = Never (free downloads skip verification),
+ * 2 = Sometimes / After 15 Minutes (no re-verification within 15 minutes).
+ */
+static NSUInteger hook_pwd_setting_free_never(id self, SEL _cmd) { (void)self; (void)_cmd; return (NSUInteger)3; }
+static NSUInteger hook_pwd_setting_paid_15min(id self, SEL _cmd) { (void)self; (void)_cmd; return (NSUInteger)2; }
+
 static void
 install_non_sep_biometrics_hooks(void)
 {
-	if (!(g_is_store_proc || g_is_payment_angel)) {
+	if (!(g_is_store_proc || g_is_payment_angel || g_is_preferences || g_is_accountsd)) {
 		return;
 	}
 	static int hw_checked = 0;
@@ -17333,7 +17432,10 @@ install_non_sep_biometrics_hooks(void)
 	}
 	static bool done_la = false;
 	static bool done_ams_bio = false;
-	if (!done_la && objc_getClass("LAContext") != Nil) {
+	static bool done_pwd_acct = false;
+	static bool done_pwd_ss = false;
+	static bool done_pwd_res = false;
+	if (!g_is_accountsd && !done_la && objc_getClass("LAContext") != Nil) {
 		done_la = true;
 		int hooked = 0;
 		hooked += rw_hook_method("LAContext", "biometryType", false,
@@ -17349,7 +17451,7 @@ install_non_sep_biometrics_hooks(void)
 			    g_proc, hooked);
 		}
 	}
-	if (!done_ams_bio && objc_getClass("AMSBiometrics") != Nil) {
+	if (!g_is_accountsd && !done_ams_bio && objc_getClass("AMSBiometrics") != Nil) {
 		done_ams_bio = true;
 		int hooked = 0;
 		hooked += rw_hook_method("AMSBiometrics", "type", true,
@@ -17368,6 +17470,46 @@ install_non_sep_biometrics_hooks(void)
 		    (IMP)hook_ams_bio_action_type, (IMP *)&orig_ams_bio_action_type) ? 1 : 0;
 		if (hooked > 0) {
 			rw_log("unixnu_auth[%s]: non-SEP AMSBiometrics password-fallback hooks armed (%d)\n",
+			    g_proc, hooked);
+		}
+	}
+	if (!done_pwd_acct && objc_getClass("ACAccount") != Nil) {
+		int hooked = 0;
+		hooked += rw_hook_method("ACAccount", "ams_freePasswordPromptSetting", false,
+		    (IMP)hook_pwd_setting_free_never, NULL) ? 1 : 0;
+		hooked += rw_hook_method("ACAccount", "ams_paidPasswordPromptSetting", false,
+		    (IMP)hook_pwd_setting_paid_15min, NULL) ? 1 : 0;
+		hooked += rw_hook_method("ACAccount", "ams_freeDownloadsPasswordSetting", false,
+		    (IMP)hook_pwd_setting_free_never, NULL) ? 1 : 0;
+		hooked += rw_hook_method("ACAccount", "ams_paidPurchasesPasswordSetting", false,
+		    (IMP)hook_pwd_setting_paid_15min, NULL) ? 1 : 0;
+		if (hooked > 0) {
+			done_pwd_acct = true;
+			rw_log("unixnu_auth[%s]: ACAccount password-policy hooks armed (free=never,paid=15m, cnt=%d)\n",
+			    g_proc, hooked);
+		}
+	}
+	if (!done_pwd_ss && objc_getClass("SSAccount") != Nil) {
+		done_pwd_ss = true;
+		int hooked = 0;
+		hooked += rw_hook_method("SSAccount", "freeDownloadsPasswordSetting", false,
+		    (IMP)hook_pwd_setting_free_never, NULL) ? 1 : 0;
+		hooked += rw_hook_method("SSAccount", "paidPurchasesPasswordSetting", false,
+		    (IMP)hook_pwd_setting_paid_15min, NULL) ? 1 : 0;
+		if (hooked > 0) {
+			rw_log("unixnu_auth[%s]: SSAccount password-policy hooks armed (free=never,paid=15m, cnt=%d)\n",
+			    g_proc, hooked);
+		}
+	}
+	if (!done_pwd_res && objc_getClass("AMSPasswordSettingsResult") != Nil) {
+		done_pwd_res = true;
+		int hooked = 0;
+		hooked += rw_hook_method("AMSPasswordSettingsResult", "freeSetting", false,
+		    (IMP)hook_pwd_setting_free_never, NULL) ? 1 : 0;
+		hooked += rw_hook_method("AMSPasswordSettingsResult", "paidSetting", false,
+		    (IMP)hook_pwd_setting_paid_15min, NULL) ? 1 : 0;
+		if (hooked > 0) {
+			rw_log("unixnu_auth[%s]: AMSPasswordSettingsResult hooks armed (free=never,paid=15m, cnt=%d)\n",
 			    g_proc, hooked);
 		}
 	}
@@ -17798,6 +17940,7 @@ rw_pending_sheet_claim_recovery(uint64_t seq)
 static void
 rw_schedule_appstored_checkmark_recovery(id taskObj, id sheetObj, const char *fromSel)
 {
+	rw_note_purchase_auth_ok(fromSel);
 	if (taskObj == nil && sheetObj == nil) {
 		return;
 	}
@@ -19053,6 +19196,7 @@ rw_install_all_objc_hooks(void)
 	if (g_is_preferences) {
 		install_anisette_hooks();
 		install_storage_hooks();
+		install_non_sep_biometrics_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
