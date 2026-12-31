@@ -2705,11 +2705,11 @@ bool NativeUfsBlock::start (IOService *provider)
   // publishes Protocol Characteristics with Physical Interconnect Location = Internal.
   OSDictionary *proto = OSDictionary::withCapacity (2);
   OSString *interconnect = OSString::withCString ("Apple Fabric");
-  OSString *location = OSString::withCString (kIOPropertyInternalKey);
+  OSString *location = OSString::withCString ("Internal");
   if (proto && interconnect && location &&
-      proto->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
-      proto->setObject (kIOPropertyPhysicalInterconnectLocationKey, location)) {
-    setProperty (kIOPropertyProtocolCharacteristicsKey, proto);
+      proto->setObject ("Physical Interconnect", interconnect) &&
+      proto->setObject ("Physical Interconnect Location", location)) {
+    setProperty ("Protocol Characteristics", proto);
   }
   OSSafeReleaseNULL (location);
   OSSafeReleaseNULL (interconnect);

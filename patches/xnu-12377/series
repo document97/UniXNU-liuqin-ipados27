@@ -29,4 +29,3 @@ liuqin-slpi-sensors-bridge.patch
 liuqin-image4-txm-stub.patch
 apple-auth-store-inject.patch
 vm-wechat-4k-trampoline.patch
-csops-entitlements-teamid.patch
