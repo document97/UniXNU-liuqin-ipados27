@@ -19620,6 +19620,9 @@ hook_sa_encode_coder(id self, SEL _cmd, id coder)
 	}
 }
 
+static bool rw_method_matches_sig(Class cls, const char *sel_name, char ret_c1, char ret_c2, unsigned int expected_nargs);
+static bool rw_method_arg_matches(Class cls, const char *sel_name, unsigned int arg_idx, char c1, char c2);
+
 static volatile int g_sa_hook_installed = 0;
 static volatile int g_sa_in_add_image_reg = 0;
 static volatile int g_sa_rehook_armed = 0;
@@ -20045,7 +20048,6 @@ rw_cgimage_downscale(void *cgImg, size_t dstW, size_t dstH)
 	return outImg;
 }
 
-typedef id (*rw_objc_alloc_fn_t)(Class, SEL) __attribute__((ns_returns_retained));
 typedef id (*rw_objc_init_cg_scale_fn_t)(__attribute__((ns_consumed)) id, SEL, void *, double)
     __attribute__((ns_returns_retained));
 
@@ -20059,7 +20061,7 @@ rw_wrap_cgimage_as_ifimage(id origImg, void *cgImg, double scale)
 	if (origImg != nil) {
 		Class origCls = object_getClass(origImg);
 		if (origCls != Nil && [origCls instancesRespondToSelector:sInit]) {
-			id obj = ((rw_objc_alloc_fn_t)objc_msgSend)(origCls, sel_registerName("alloc"));
+			id obj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)origCls, sel_registerName("alloc"));
 			if (obj != nil) {
 				id wrapped = ((rw_objc_init_cg_scale_fn_t)objc_msgSend)(obj, sInit, cgImg, scale);
 				if (wrapped != nil) {
@@ -20072,7 +20074,7 @@ rw_wrap_cgimage_as_ifimage(id origImg, void *cgImg, double scale)
 	for (size_t i = 0; i < sizeof(kImgClasses) / sizeof(kImgClasses[0]); i++) {
 		Class cls = objc_getClass(kImgClasses[i]);
 		if (cls != Nil && [cls instancesRespondToSelector:sInit]) {
-			id obj = ((rw_objc_alloc_fn_t)objc_msgSend)(cls, sel_registerName("alloc"));
+			id obj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
 			if (obj != nil) {
 				id wrapped = ((rw_objc_init_cg_scale_fn_t)objc_msgSend)(obj, sInit, cgImg, scale);
 				if (wrapped != nil) {
