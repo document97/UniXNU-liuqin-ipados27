@@ -6034,8 +6034,24 @@ static void rw_dd_capture_purchase_account(id acct);
  * App Store passwordless free downloads (setting=3 Never) and 15-minute repeat
  * purchase grace window (setting=2 Sometimes / 900s).
  */
+#define UNIXNU_PURCHASE_AUTH_NOTIFY_NAME "org.unixnu.purchase.auth15m"
 static int64_t g_last_purchase_auth_mono_sec = 0LL;
 static int32_t g_pwd_settings_sync_once = 0;
+static volatile int g_store_ams_ui_dialog_done = 0;
+
+static int
+rw_purchase_auth_notify_token(void)
+{
+	static dispatch_once_t once;
+	static int tok = -1;
+	dispatch_once(&once, ^{
+		int t = -1;
+		if (notify_register_check(UNIXNU_PURCHASE_AUTH_NOTIFY_NAME, &t) == NOTIFY_STATUS_OK) {
+			tok = t;
+		}
+	});
+	return tok;
+}
 
 static int64_t
 rw_purchase_mono_now_sec(void)
@@ -6053,6 +6069,10 @@ rw_note_purchase_auth_ok(const char *src)
 	int64_t now = rw_purchase_mono_now_sec();
 	if (now > 0LL) {
 		__atomic_store_n(&g_last_purchase_auth_mono_sec, now, __ATOMIC_RELEASE);
+		int tok = rw_purchase_auth_notify_token();
+		if (tok >= 0) {
+			(void)notify_set_state(tok, (uint64_t)now);
+		}
 		rw_log("unixnu_auth[%s]: 15-min purchase auth window armed (src=%s)\n",
 		    g_proc, src ? src : "?");
 	}
@@ -6061,12 +6081,26 @@ rw_note_purchase_auth_ok(const char *src)
 static bool
 rw_within_15min_auth_window(void)
 {
-	int64_t last = __atomic_load_n(&g_last_purchase_auth_mono_sec, __ATOMIC_ACQUIRE);
-	if (last <= 0LL) {
+	int64_t now = rw_purchase_mono_now_sec();
+	if (now <= 0LL) {
 		return false;
 	}
-	int64_t now = rw_purchase_mono_now_sec();
-	return (now >= last) && ((now - last) < 900LL);
+	int64_t last = __atomic_load_n(&g_last_purchase_auth_mono_sec, __ATOMIC_ACQUIRE);
+	if (last > 0LL && now >= last && (now - last) < 900LL) {
+		return true;
+	}
+	int tok = rw_purchase_auth_notify_token();
+	if (tok >= 0) {
+		uint64_t shared_ts = 0ULL;
+		if (notify_get_state(tok, &shared_ts) == NOTIFY_STATUS_OK && shared_ts > 0ULL) {
+			int64_t st = (int64_t)shared_ts;
+			if (now >= st && (now - st) < 900LL) {
+				__atomic_store_n(&g_last_purchase_auth_mono_sec, st, __ATOMIC_RELEASE);
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 static void
@@ -6153,7 +6187,10 @@ rw_dialog_find_15min_action_id(id req, char *titleBuf, size_t titleCap, char *bt
 	    rw_nsstr_contains_ci(title, "require") || rw_nsstr_contains_ci(msg, "require") ||
 	    rw_nsstr_contains_ci(title, "\xe9\x9c\x80\xe8\xa6\x81") || rw_nsstr_contains_ci(msg, "\xe9\x9c\x80\xe8\xa6\x81") ||
 	    rw_nsstr_contains_ci(msg, "purchase") || rw_nsstr_contains_ci(msg, "\xe8\xb4\xad\xe4\xb9\xb0");
+	bool hasFreeCtx = rw_nsstr_contains_ci(title, "free") || rw_nsstr_contains_ci(msg, "free") ||
+	    rw_nsstr_contains_ci(title, "\xe5\x85\x8d\xe8\xb4\xb9") || rw_nsstr_contains_ci(msg, "\xe5\x85\x8d\xe8\xb4\xb9");
 	NSString *fifteenId = nil;
+	NSString *freeYesId = nil;
 	size_t bpos = 0u;
 	SEL idSel = sel_registerName("identifier");
 	NSUInteger actCnt = actions != nil ? actions.count : 0u;
@@ -6186,8 +6223,26 @@ rw_dialog_find_15min_action_id(id req, char *titleBuf, size_t titleCap, char *bt
 		if (fifteenId == nil && aid != nil && rw_nsstr_contains_ci(at, "15")) {
 			fifteenId = aid;
 		}
+		if (freeYesId == nil && aid != nil && hasFreeCtx) {
+			bool isNeg = rw_nsstr_contains_ci(at, "not") || rw_nsstr_contains_ci(at, "never") ||
+			    rw_nsstr_contains_ci(at, "cancel") || rw_nsstr_contains_ci(at, "\xe5\x90\xa6") ||
+			    rw_nsstr_contains_ci(at, "\xe4\xb8\x8d") || rw_nsstr_contains_ci(at, "\xe5\x8f\x96\xe6\xb6\x88") ||
+			    rw_nsstr_contains_ci(at, "\xe4\xbb\xa5\xe5\x90\x8e") ||
+			    (at != nil && [at caseInsensitiveCompare:@"no"] == NSOrderedSame);
+			bool isPos = rw_nsstr_contains_ci(at, "yes") || rw_nsstr_contains_ci(at, "save") ||
+			    rw_nsstr_contains_ci(at, "\xe6\x98\xaf") || rw_nsstr_contains_ci(at, "\xe4\xbf\x9d\xe5\xad\x98") ||
+			    rw_nsstr_contains_ci(at, "\xe5\xad\x98\xe5\x82\xa8") || rw_nsstr_contains_ci(at, "\xe5\xa5\xbd") ||
+			    rw_nsstr_contains_ci(at, "\xe7\xa1\xae\xe5\xae\x9a");
+			if (isPos && !isNeg) {
+				freeYesId = aid;
+			}
+		}
 	}
-	return (actCnt >= 2u && hasPwdCtx && fifteenId != nil) ? fifteenId : nil;
+	if (actCnt >= 2u && hasPwdCtx) {
+		if (fifteenId != nil) return fifteenId;
+		if (hasFreeCtx && freeYesId != nil) return freeYesId;
+	}
+	return nil;
 }
 
 static id
@@ -6260,6 +6315,13 @@ static id
 hook_ams_alert_present(id self, SEL _cmd)
 {
 	return rw_handle_ams_dialog_present(self, _cmd, orig_ams_alert_present, "AMSAlertDialogTask");
+}
+
+static id (*orig_ams_ui_alert_present)(id, SEL);
+static id
+hook_ams_ui_alert_present(id self, SEL _cmd)
+{
+	return rw_handle_ams_dialog_present(self, _cmd, orig_ams_ui_alert_present, "AMSUIAlertDialogTask");
 }
 
 static id (*orig_ams_encode_purchase)(id, SEL);
@@ -7191,6 +7253,14 @@ install_store_hooks(void)
 			if (g_store_verbose) {
 				rw_log("unixnu_auth[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
 			}
+		}
+	}
+	if (!g_is_accountsd && __atomic_load_n(&g_store_ams_ui_dialog_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("AMSUIAlertDialogTask") != Nil) {
+		if (rw_hook_method("AMSUIAlertDialogTask", "present", false,
+		        (IMP)hook_ams_ui_alert_present, (IMP *)&orig_ams_ui_alert_present)) {
+			__atomic_store_n(&g_store_ams_ui_dialog_done, 1, __ATOMIC_RELEASE);
+			rw_log("unixnu_auth[%s]: AMSUIAlertDialogTask present hook armed\n", g_proc);
 		}
 	}
 	if (!g_is_accountsd && !done_asd && objc_getClass("ASDPurchaseManager") != Nil) {
@@ -19042,6 +19112,94 @@ hook_st_space_free_bytes(id self, SEL _cmd)
 	return orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
 }
 
+static void
+rw_fix_sa_results_ivars(id res)
+{
+	if (res == nil) {
+		return;
+	}
+	unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+	if (fixed < 20000000000ULL) {
+		return;
+	}
+	Class nsObjCls = [NSObject class];
+	for (Class cls = object_getClass(res); cls != Nil && cls != nsObjCls; cls = class_getSuperclass(cls)) {
+		unsigned int icnt = 0;
+		Ivar *ivars = class_copyIvarList(cls, &icnt);
+		for (unsigned int i = 0; i < icnt && ivars != NULL; i++) {
+			const char *iname = ivar_getName(ivars[i]);
+			const char *itype = ivar_getTypeEncoding(ivars[i]);
+			if (iname == NULL || itype == NULL || (itype[0] != 'q' && itype[0] != 'Q')) {
+				continue;
+			}
+			if (strcasestr(iname, "capacity") == NULL && strcasestr(iname, "total") == NULL) {
+				continue;
+			}
+			int64_t *ptr = (int64_t *)((uint8_t *)(__bridge void *)res + ivar_getOffset(ivars[i]));
+			int64_t oldv = *ptr;
+			if (oldv > 0LL && oldv < 20000000000LL) {
+				*ptr = (int64_t)fixed;
+				if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+					rw_log("unixnu_auth[Preferences]: SAAppSizerResults ivar %s %lld -> %llu\n",
+					    iname, oldv, fixed);
+				}
+			}
+		}
+		if (ivars != NULL) free(ivars);
+	}
+}
+
+typedef id (*rw_objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+static rw_objc_init1_fn_t orig_sa_init_coder = NULL;
+static id __attribute__((ns_returns_retained))
+hook_sa_init_coder(__attribute__((ns_consumed)) id self, SEL _cmd, id coder)
+{
+	rw_objc_init1_fn_t orig_fn = __atomic_load_n(&orig_sa_init_coder, __ATOMIC_ACQUIRE);
+	id r = orig_fn != NULL ? orig_fn(self, _cmd, coder) : self;
+	if (r != nil) {
+		rw_fix_sa_results_ivars(r);
+	}
+	return r;
+}
+
+static long long (*orig_sa_disk_cap)(id, SEL);
+static long long
+hook_sa_disk_cap(id self, SEL _cmd)
+{
+	rw_fix_sa_results_ivars(self);
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_sa_disk_cap, __ATOMIC_ACQUIRE);
+	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+	if (sz > 0LL && sz < 20000000000LL) {
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > (unsigned long long)sz) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+				rw_log("unixnu_auth[Preferences]: SAAppSizerResults diskCapacity %lld -> %llu\n", sz, fixed);
+			}
+			return (long long)fixed;
+		}
+	}
+	return sz;
+}
+
+static void (*orig_sa_set_disk_cap)(id, SEL, long long);
+static void
+hook_sa_set_disk_cap(id self, SEL _cmd, long long sz)
+{
+	if (sz > 0LL && sz < 20000000000LL) {
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > (unsigned long long)sz) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+				rw_log("unixnu_auth[Preferences]: SAAppSizerResults setDiskCapacity %lld -> %llu\n", sz, fixed);
+			}
+			sz = (long long)fixed;
+		}
+	}
+	void (*orig_fn)(id, SEL, long long) = __atomic_load_n(&orig_sa_set_disk_cap, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, sz);
+	}
+}
+
 static NSDictionary *(*orig_fm_fs_attrs)(id, SEL, NSString *, NSError *__autoreleasing *);
 static NSDictionary *
 hook_fm_fs_attrs(id self, SEL _cmd, NSString *path, NSError *__autoreleasing *error)
@@ -19086,6 +19244,18 @@ rw_method_matches_sig(Class cls, const char *sel_name, char ret_c1, char ret_c2,
 	return ok;
 }
 
+static bool
+rw_method_arg_matches(Class cls, const char *sel_name, unsigned int arg_idx, char c1, char c2)
+{
+	if (cls == Nil || sel_name == NULL) return false;
+	Method m = class_getInstanceMethod(cls, sel_registerName(sel_name));
+	if (m == NULL || arg_idx >= method_getNumberOfArguments(m)) return false;
+	char *at = method_copyArgumentType(m, arg_idx);
+	bool ok = (at != NULL && (at[0] == c1 || (c2 != '\0' && at[0] == c2)));
+	if (at != NULL) free(at);
+	return ok;
+}
+
 static void
 install_storage_hooks(void)
 {
@@ -19095,6 +19265,7 @@ install_storage_hooks(void)
 	static bool done_fm = false;
 	static bool done_st_mon = false;
 	static bool done_st_space = false;
+	static bool done_sa_results = false;
 	if (!done_fm && objc_getClass("NSFileManager") != Nil) {
 		done_fm = true;
 		if (rw_hook_method("NSFileManager", "attributesOfFileSystemForPath:error:", false,
@@ -19199,7 +19370,31 @@ install_storage_hooks(void)
 		}
 		rw_log("unixnu_auth[Preferences]: STStorageSpace hooks armed (%d)\n", hooked);
 	}
-	if (done_st_mon && done_st_space) {
+	Class saCls = objc_getClass("SAAppSizerResults");
+	if (!done_sa_results && saCls != Nil) {
+		done_sa_results = true;
+		rw_dump_objc_class_layout_once(saCls, "SAAppSizerResults");
+		int hooked = 0;
+		if (rw_method_matches_sig(saCls, "initWithCoder:", '@', '\0', 3u) &&
+		    rw_method_arg_matches(saCls, "initWithCoder:", 2u, '@', '\0') &&
+		    rw_hook_method("SAAppSizerResults", "initWithCoder:", false,
+		        (IMP)hook_sa_init_coder, (IMP *)&orig_sa_init_coder)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(saCls, "diskCapacity", 'q', 'Q', 2u) &&
+		    rw_hook_method("SAAppSizerResults", "diskCapacity", false,
+		        (IMP)hook_sa_disk_cap, (IMP *)&orig_sa_disk_cap)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(saCls, "setDiskCapacity:", 'v', '\0', 3u) &&
+		    rw_method_arg_matches(saCls, "setDiskCapacity:", 2u, 'q', 'Q') &&
+		    rw_hook_method("SAAppSizerResults", "setDiskCapacity:", false,
+		        (IMP)hook_sa_set_disk_cap, (IMP *)&orig_sa_set_disk_cap)) {
+			hooked++;
+		}
+		rw_log("unixnu_auth[Preferences]: SAAppSizerResults hooks armed (%d)\n", hooked);
+	}
+	if (done_st_mon && done_st_space && done_sa_results) {
 		__atomic_store_n(&g_pref_storage_done, 1, __ATOMIC_RELEASE);
 	}
 }
@@ -19368,6 +19563,7 @@ rw_install_all_objc_hooks(void)
 	install_payment_sheet_hooks();
 	if (g_is_appstore &&
 	    __atomic_load_n(&g_store_ams_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_store_ams_ui_dialog_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_store_rp_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_store_req_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_mescal_ams_done, __ATOMIC_ACQUIRE) != 0 &&
@@ -19532,7 +19728,12 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	if (g_is_preferences && __atomic_load_n(&g_pref_storage_done, __ATOMIC_ACQUIRE) == 0 &&
 	    (hdr64->filetype == MH_BUNDLE ||
-	     (base != NULL && (strstr(base, "StorageSettings") != NULL || strstr(base, "Settings") != NULL)))) {
+	     (base != NULL && (strstr(base, "StorageSettings") != NULL || strstr(base, "StorageData") != NULL ||
+	                       strstr(base, "SpaceAttribution") != NULL || strstr(base, "Settings") != NULL)))) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if ((g_is_appstore || g_is_appstored) && __atomic_load_n(&g_store_ams_ui_dialog_done, __ATOMIC_ACQUIRE) == 0 &&
+	    base != NULL && strstr(base, "AppleMediaServicesUI") != NULL) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if ((g_is_appstored || g_is_payment_angel) && base != NULL &&

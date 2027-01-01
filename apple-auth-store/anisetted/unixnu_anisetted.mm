@@ -3675,7 +3675,7 @@ liuqin_one_shot_cache_housekeeping(void)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *stateDir = @"/private/var/db/unixnu";
-    NSString *markerPath = [stateDir stringByAppendingPathComponent:@"b99-icon-reset-v1"];
+    NSString *markerPath = [stateDir stringByAppendingPathComponent:@"b100-icon-reset-v2"];
     if ([fm fileExistsAtPath:markerPath]) {
         return;
     }
@@ -3684,24 +3684,30 @@ liuqin_one_shot_cache_housekeeping(void)
                          attributes:nil
                               error:nil];
 
+    int removedCount = 0;
     NSArray<NSString *> *directTargets = @[
         @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
+        @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.iconservices.store",
+        @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconServices",
         @"/private/var/mobile/Library/Caches/com.apple.IconsCache",
+        @"/private/var/mobile/Library/Caches/com.apple.IconServices",
+        @"/private/var/mobile/Library/Caches/com.apple.Preferences",
         @"/Library/Caches/com.apple.iconservices.store",
         @"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
     ];
     for (NSString *path in directTargets) {
         if ([fm fileExistsAtPath:path]) {
-            (void)[fm removeItemAtPath:path error:nil];
+            if ([fm removeItemAtPath:path error:nil]) {
+                removedCount++;
+            }
         }
     }
 
+    /* Include /private/var/folders/zz (system daemons like _iconservices/root) as well as user buckets;
+     * strictly limit deletion to the iconservices cache leaf directories inside C/. */
     NSString *foldersRoot = @"/private/var/folders";
     NSArray<NSString *> *buckets = [fm contentsOfDirectoryAtPath:foldersRoot error:nil];
     for (NSString *bucket in buckets) {
-        if ([bucket isEqualToString:@"zz"]) {
-            continue;
-        }
         NSString *bucketPath = [foldersRoot stringByAppendingPathComponent:bucket];
         NSDictionary *bAttrs = [fm attributesOfItemAtPath:bucketPath error:nil];
         if (![[bAttrs fileType] isEqualToString:NSFileTypeDirectory]) {
@@ -3715,10 +3721,12 @@ liuqin_one_shot_cache_housekeeping(void)
                 continue;
             }
             NSString *cDir = [subPath stringByAppendingPathComponent:@"C"];
-            for (NSString *leaf in @[ @"com.apple.iconservices", @"com.apple.iconservices.store" ]) {
+            for (NSString *leaf in @[ @"com.apple.iconservices", @"com.apple.iconservices.store", @"com.apple.IconServices" ]) {
                 NSString *target = [cDir stringByAppendingPathComponent:leaf];
                 if ([fm fileExistsAtPath:target]) {
-                    (void)[fm removeItemAtPath:target error:nil];
+                    if ([fm removeItemAtPath:target error:nil]) {
+                        removedCount++;
+                    }
                 }
             }
         }
@@ -3726,12 +3734,13 @@ liuqin_one_shot_cache_housekeeping(void)
 
     liuqin_sigterm_by_comm_prefix("iconservicesd");
     liuqin_sigterm_by_comm_prefix("iconservicesage");
+    liuqin_sigterm_by_comm_prefix("Preferences");
 
-    [@"b99-icon-reset-v1\n" writeToFile:markerPath
+    [@"b100-icon-reset-v2\n" writeToFile:markerPath
                              atomically:YES
                                encoding:NSUTF8StringEncoding
                                   error:nil];
-    os_log_error(g_log, "unixnu-anisetted: completed one-shot b99 icon cache reset");
+    os_log_error(g_log, "unixnu-anisetted: completed one-shot b100 icon cache reset (removed=%d)", removedCount);
 }
 
 int
