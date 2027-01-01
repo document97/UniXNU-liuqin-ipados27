@@ -62,7 +62,9 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // level, [11] charge current mA, [12] adapter watts, [13] bits: 0 cell 1 authenticated, 1 cell 2, 2 PD adapter authenticated, 3 input
 // suspended (each with bit +8 set when read), [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
-extern "C" {volatile int32_t native_charger_auth_stats[32];}
+extern "C" {volatile int32_t native_charger_auth_stats[40];}
+static_assert(14u + ChargeDiagnosticCount <= sizeof(native_charger_auth_stats) / sizeof(native_charger_auth_stats[0]),
+              "native_charger_auth_stats too small for ChargeDiagnosticCount");
 
 namespace {
 // The keyboard/backlight/sleep threads only write atomics. This service and its event source live for the platform lifetime.
@@ -712,7 +714,8 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_auth_stats[9] = (int32_t)auth.errors; native_charger_auth_stats[10] = (int32_t)auth.timeouts;
         native_charger_auth_stats[11] = (int32_t)auth.retries; native_charger_auth_stats[12] = auth.host_ready;
         native_charger_auth_stats[13] = (int32_t)auth.diagnostic_valid;
-        for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
+        constexpr unsigned kMaxDiag = (unsigned)(sizeof(native_charger_auth_stats) / sizeof(native_charger_auth_stats[0])) - 14u;
+        for (unsigned i = 0; i < ChargeDiagnosticCount && i < kMaxDiag; ++i)
             native_charger_auth_stats[14+i] = ((auth.diagnostic_valid >> i) & 1u) ? auth.diagnostic[i] : -1;
     }
     void handle(int result) {
