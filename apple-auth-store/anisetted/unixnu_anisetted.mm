@@ -3675,7 +3675,7 @@ liuqin_one_shot_cache_housekeeping(void)
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *stateDir = @"/private/var/db/unixnu";
-    NSString *markerPath = [stateDir stringByAppendingPathComponent:@"b98-housekeep-v1"];
+    NSString *markerPath = [stateDir stringByAppendingPathComponent:@"b99-icon-reset-v1"];
     if ([fm fileExistsAtPath:markerPath]) {
         return;
     }
@@ -3685,11 +3685,10 @@ liuqin_one_shot_cache_housekeeping(void)
                               error:nil];
 
     NSArray<NSString *> *directTargets = @[
+        @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
+        @"/private/var/mobile/Library/Caches/com.apple.IconsCache",
         @"/Library/Caches/com.apple.iconservices.store",
         @"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
-        @"/private/var/MobileSoftwareUpdate/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdate",
-        @"/private/var/MobileSoftwareUpdate/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdateDocumentation",
-        @"/private/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist",
     ];
     for (NSString *path in directTargets) {
         if ([fm fileExistsAtPath:path]) {
@@ -3727,13 +3726,12 @@ liuqin_one_shot_cache_housekeeping(void)
 
     liuqin_sigterm_by_comm_prefix("iconservicesd");
     liuqin_sigterm_by_comm_prefix("iconservicesage");
-    liuqin_sigterm_by_comm_prefix("softwareupdates");
 
-    [@"b98-housekeep-v1\n" writeToFile:markerPath
-                            atomically:YES
-                              encoding:NSUTF8StringEncoding
-                                 error:nil];
-    os_log_error(g_log, "unixnu-anisetted: completed one-shot b98 icon & softwareupdate cache reset");
+    [@"b99-icon-reset-v1\n" writeToFile:markerPath
+                             atomically:YES
+                               encoding:NSUTF8StringEncoding
+                                  error:nil];
+    os_log_error(g_log, "unixnu-anisetted: completed one-shot b99 icon cache reset");
 }
 
 int

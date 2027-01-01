@@ -276,7 +276,10 @@ class ShengBattery : public IOPMPowerSource {
         static const int charger[13] = {BmUsbOnline, BmUsbType, BmUsbAdapter, BmRealType, BmUsbLimit, BmUsbMax, BmUsbVoltage, BmUsbCurrent,
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
-        if (qcom_dwc3_vbus && ((bm.valid >> BmUsbOnline) & 1u)) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
+        if (qcom_dwc3_vbus && ((bm.valid >> BmUsbOnline) & 1u)) {
+            if (bm.value[BmUsbOnline] != 0) qcom_dwc3_vbus(1);
+            else if (usbDisconnected) qcom_dwc3_vbus(0);
+        }
         for (unsigned i = 0; i < 13; ++i)
             native_charger_stats[i] = ((bm.valid >> charger[i]) & 1u) ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
         static const int bits[4] = {BmAuthentic, BmSlaveAuthentic, BmPdVerified, BmInputSuspend};
@@ -319,7 +322,8 @@ class ShengBattery : public IOPMPowerSource {
         in.board_valid = 0u;  // liuqin board NTCs not mapped; falls back cleanly to ADSP battery_mc
         in.usb_mc = SHENG_CT_TEMP_NONE;
         in.usb_valid = 0u;
-        in.external = s.external ? 1u : 0u;
+        const bool effectiveExternal = s.external || (!usbDisconnected && lastExternal);
+        in.external = effectiveExternal ? 1u : 0u;
         in.panel_off = panelOff ? 1u : 0u;
         in.gpu_busy_pm = 0u;
         in.dt_ms = dt;
@@ -334,14 +338,14 @@ class ShengBattery : public IOPMPowerSource {
             maxFccUa = (uint32_t)bm.value[BmThermalLevelMax];
         }
         const uint32_t targetFccUa = out.fcc_ua > maxFccUa ? maxFccUa : out.fcc_ua;
-        // If ADSP is still stuck at its boot thermal/FCC cap (e.g. 2000000 uA) while we want
-        // full 67W charging, ensure prop 10 (thermal level), prop 12 (FCC uA), and XM_PROP_THERMAL_REMOVE (0x53) are written.
-        const bool wallExternal = s.external && !isPcUsbDataPort();
+        // Keep XM_PROP_THERMAL_REMOVE steady across transient PD->PPS online glitches so
+        // ADSP does not drop out of 2:1 fast-charge mode during renegotiation.
+        const bool wallExternal = effectiveExternal && !isPcUsbDataPort();
         const bool wantThermalRemove = thermalRemoveEnabled && wallExternal && out.thermal_level == 0u;
-        const bool liftNeeded = s.external && out.thermal_level == 0u &&
+        const bool liftNeeded = effectiveExternal && out.thermal_level == 0u &&
             ((bm.valid >> BmThermalLevel) & 1u) && bm.value[BmThermalLevel] > 0 &&
             bm.value[BmThermalLevel] < 6000000 && bm.thermal_acked != 0;
-        const bool fccLiftNeeded = fccWriteEnabled && s.external && targetFccUa >= 6000000u &&
+        const bool fccLiftNeeded = fccWriteEnabled && effectiveExternal && targetFccUa >= 6000000u &&
             ((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0 &&
             bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != targetFccUa;
         const bool trLiftNeeded = thermalRemoveEnabled &&
@@ -357,7 +361,7 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
         if (thermalTimer) {
-            if (s.external || thermal.need_reset_send) thermalTimer->setTimeoutMS(SHENG_CT_POLL_MS);
+            if (effectiveExternal || thermal.need_reset_send) thermalTimer->setTimeoutMS(SHENG_CT_POLL_MS);
             else thermalTimer->cancelTimeout();
         }
     }
@@ -546,8 +550,9 @@ class ShengBattery : public IOPMPowerSource {
             setExternalChargeCapable(s.external);
             // iPadOS powerd reads AppleRawExternalConnected to allow displayed battery % to rise while charging.
             flag("AppleRawExternalConnected", s.external);
-            if (s.external != lastExternal) {
-                lastExternal = s.external;
+            const bool effExternal = s.external || (!usbDisconnected && lastExternal);
+            if (effExternal != lastExternal) {
+                lastExternal = effExternal;
                 if (refresh) refresh->setTimeoutMS(refreshIntervalMs());
             }
         }

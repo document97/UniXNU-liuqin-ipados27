@@ -6109,6 +6109,159 @@ rw_sync_password_settings_once(id acct, id bag)
 	});
 }
 
+static bool
+rw_nsstr_contains_ci(NSString *s, const char *needle)
+{
+	if (s == nil || needle == NULL || ![s isKindOfClass:[NSString class]]) {
+		return false;
+	}
+	const char *u = s.UTF8String;
+	return (u != NULL && strcasestr(u, needle) != NULL);
+}
+
+static NSString *
+rw_dialog_find_15min_action_id(id req, char *titleBuf, size_t titleCap, char *btnsBuf, size_t btnsCap)
+{
+	if (titleBuf != NULL && titleCap > 0u) titleBuf[0] = '\0';
+	if (btnsBuf != NULL && btnsCap > 0u) btnsBuf[0] = '\0';
+	if (req == nil) {
+		return nil;
+	}
+	NSString *title = nil;
+	NSString *msg = nil;
+	NSArray *actions = nil;
+	SEL titleSel = sel_registerName("title");
+	SEL msgSel = sel_registerName("message");
+	SEL actsSel = sel_registerName("buttonActions");
+	if ([req respondsToSelector:titleSel]) {
+		id obj = ((id (*)(id, SEL))objc_msgSend)(req, titleSel);
+		if ([obj isKindOfClass:[NSString class]]) title = (NSString *)obj;
+	}
+	if ([req respondsToSelector:msgSel]) {
+		id obj = ((id (*)(id, SEL))objc_msgSend)(req, msgSel);
+		if ([obj isKindOfClass:[NSString class]]) msg = (NSString *)obj;
+	}
+	if ([req respondsToSelector:actsSel]) {
+		id obj = ((id (*)(id, SEL))objc_msgSend)(req, actsSel);
+		if ([obj isKindOfClass:[NSArray class]]) actions = (NSArray *)obj;
+	}
+	if (titleBuf != NULL && titleCap > 1u && title != nil && title.UTF8String != NULL) {
+		strlcpy(titleBuf, title.UTF8String, titleCap);
+	}
+	bool hasPwdCtx = rw_nsstr_contains_ci(title, "password") || rw_nsstr_contains_ci(msg, "password") ||
+	    rw_nsstr_contains_ci(title, "\xe5\xaf\x86\xe7\xa0\x81") || rw_nsstr_contains_ci(msg, "\xe5\xaf\x86\xe7\xa0\x81") ||
+	    rw_nsstr_contains_ci(title, "require") || rw_nsstr_contains_ci(msg, "require") ||
+	    rw_nsstr_contains_ci(title, "\xe9\x9c\x80\xe8\xa6\x81") || rw_nsstr_contains_ci(msg, "\xe9\x9c\x80\xe8\xa6\x81") ||
+	    rw_nsstr_contains_ci(msg, "purchase") || rw_nsstr_contains_ci(msg, "\xe8\xb4\xad\xe4\xb9\xb0");
+	NSString *fifteenId = nil;
+	size_t bpos = 0u;
+	SEL idSel = sel_registerName("identifier");
+	NSUInteger actCnt = actions != nil ? actions.count : 0u;
+	for (id act in actions) {
+		NSString *at = nil;
+		NSString *aid = nil;
+		if ([act respondsToSelector:titleSel]) {
+			id obj = ((id (*)(id, SEL))objc_msgSend)(act, titleSel);
+			if ([obj isKindOfClass:[NSString class]]) at = (NSString *)obj;
+		}
+		if ([act respondsToSelector:idSel]) {
+			id obj = ((id (*)(id, SEL))objc_msgSend)(act, idSel);
+			if ([obj isKindOfClass:[NSString class]]) aid = (NSString *)obj;
+		}
+		if (btnsBuf != NULL && btnsCap > 2u && at != nil && at.UTF8String != NULL) {
+			size_t alen = strlen(at.UTF8String);
+			if (bpos > 0u && bpos + 1u < btnsCap) btnsBuf[bpos++] = '|';
+			size_t avail = (bpos + 1u < btnsCap) ? (btnsCap - 1u - bpos) : 0u;
+			if (avail > 0u) {
+				size_t cp = alen < avail ? alen : avail;
+				memcpy(btnsBuf + bpos, at.UTF8String, cp);
+				bpos += cp;
+				btnsBuf[bpos] = '\0';
+			}
+		}
+		if (rw_nsstr_contains_ci(at, "always") || rw_nsstr_contains_ci(at, "\xe5\xa7\x8b\xe7\xbb\x88") ||
+		    rw_nsstr_contains_ci(at, "password") || rw_nsstr_contains_ci(at, "\xe5\xaf\x86\xe7\xa0\x81")) {
+			hasPwdCtx = true;
+		}
+		if (fifteenId == nil && aid != nil && rw_nsstr_contains_ci(at, "15")) {
+			fifteenId = aid;
+		}
+	}
+	return (actCnt >= 2u && hasPwdCtx && fifteenId != nil) ? fifteenId : nil;
+}
+
+static id
+rw_handle_ams_dialog_present(id self, SEL _cmd, id (*orig_fn)(id, SEL), const char *clsName)
+{
+	if (!(g_is_appstored || g_is_appstore) || self == nil) {
+		return orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	}
+	SEL reqSel = sel_registerName("request");
+	id req = [self respondsToSelector:reqSel] ? ((id (*)(id, SEL))objc_msgSend)(self, reqSel) : nil;
+	char titleBuf[96];
+	char btnsBuf[160];
+	NSString *chosenId = rw_dialog_find_15min_action_id(req, titleBuf, sizeof(titleBuf), btnsBuf, sizeof(btnsBuf));
+	bool in15m = rw_within_15min_auth_window();
+	rw_log("unixnu_auth[%s]: %s present title=%s btns=%s match15=%d in15m=%d\n",
+	    g_proc, clsName ? clsName : "AMSDialog", titleBuf[0] ? titleBuf : "?",
+	    btnsBuf[0] ? btnsBuf : "?", chosenId != nil ? 1 : 0, in15m ? 1 : 0);
+	if (chosenId != nil && in15m) {
+		Class resCls = objc_getClass("AMSDialogResult");
+		Class promiseCls = objc_getClass("AMSPromise");
+		SEL initResSel = sel_registerName("initWithOriginalRequest:selectedActionIdentifier:");
+		SEL promResSel = sel_registerName("promiseWithResult:");
+		if (resCls != Nil && promiseCls != Nil &&
+		    [resCls instancesRespondToSelector:initResSel] &&
+		    [(id)promiseCls respondsToSelector:promResSel]) {
+			id allocObj = ((id (*)(Class, SEL))objc_msgSend)(resCls, sel_registerName("alloc"));
+			id resObj = allocObj != nil
+			    ? ((id (*)(id, SEL, id, id))objc_msgSend)(allocObj, initResSel, req, chosenId)
+			    : nil;
+			if (resObj != nil) {
+				id prom = ((id (*)(Class, SEL, id))objc_msgSend)(promiseCls, promResSel, resObj);
+				if (prom != nil) {
+					rw_log("unixnu_auth[%s]: %s auto-accepted 15-min password prompt within active window\n",
+					    g_proc, clsName ? clsName : "AMSDialog");
+					return prom;
+				}
+			}
+		}
+	}
+	id prom = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (chosenId != nil && prom != nil) {
+		SEL finSel = sel_registerName("addFinishBlock:");
+		if ([prom respondsToSelector:finSel]) {
+			NSString *expectId = [chosenId copy];
+			void (^cb)(id, id) = ^(id res, id err) {
+				(void)err;
+				SEL selIdSel = sel_registerName("selectedActionIdentifier");
+				if (res != nil && [res respondsToSelector:selIdSel]) {
+					id picked = ((id (*)(id, SEL))objc_msgSend)(res, selIdSel);
+					if ([picked isKindOfClass:[NSString class]] && [(NSString *)picked isEqualToString:expectId]) {
+						rw_note_purchase_auth_ok("AMSDialog15mUser");
+					}
+				}
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(prom, finSel, cb);
+		}
+	}
+	return prom;
+}
+
+static id (*orig_ams_sys_alert_present)(id, SEL);
+static id
+hook_ams_sys_alert_present(id self, SEL _cmd)
+{
+	return rw_handle_ams_dialog_present(self, _cmd, orig_ams_sys_alert_present, "AMSSystemAlertDialogTask");
+}
+
+static id (*orig_ams_alert_present)(id, SEL);
+static id
+hook_ams_alert_present(id self, SEL _cmd)
+{
+	return rw_handle_ams_dialog_present(self, _cmd, orig_ams_alert_present, "AMSAlertDialogTask");
+}
+
 static id (*orig_ams_encode_purchase)(id, SEL);
 static id
 hook_ams_encode_purchase(id self, SEL _cmd)
@@ -7029,6 +7182,8 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSMediaTokenServiceStore", "retrieveToken", false, (IMP)hook_token_store_retrieve, (IMP *)&orig_token_store_retrieve) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
+		cnt += rw_hook_method("AMSSystemAlertDialogTask", "present", false, (IMP)hook_ams_sys_alert_present, (IMP *)&orig_ams_sys_alert_present) ? 1 : 0;
+		cnt += rw_hook_method("AMSAlertDialogTask", "present", false, (IMP)hook_ams_alert_present, (IMP *)&orig_ams_alert_present) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
 			__atomic_store_n(&g_store_ams_done, 1, __ATOMIC_RELEASE);
@@ -7296,8 +7451,12 @@ rw_compute_fixed_total_disk_cap(void)
 			unsigned long long dataCap = [tdata unsignedLongLongValue];
 			unsigned long long sysCap = [tsys isKindOfClass:[NSNumber class]]
 			    ? [tsys unsignedLongLongValue] : 0ULL;
-			if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
+			if (diskCap >= 20000000000ULL && (dataCap == 0ULL || diskCap >= dataCap)) {
+				fixed = diskCap;
+			} else if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
 				fixed = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
+			} else if (dataCap >= 20000000000ULL) {
+				fixed = dataCap + sysCap;
 			}
 		}
 	}
@@ -18707,7 +18866,7 @@ rw_fix_storage_space_ivars(id space)
 	int64_t newTotal = totalPtr != NULL ? *totalPtr : (int64_t)fixed;
 	int64_t availForUsed = (availPtr != NULL && oldAvail > 0LL) ? oldAvail : (freePtr != NULL && oldFree > 0LL ? oldFree : 0LL);
 	int64_t newUsed = oldUsed;
-	if (usedPtr != NULL) {
+	if (usedPtr != NULL && (oldUsed < 0LL || oldUsed > newTotal)) {
 		newUsed = newTotal - availForUsed;
 		if (newUsed < 0LL) newUsed = 0LL;
 		*usedPtr = newUsed;
