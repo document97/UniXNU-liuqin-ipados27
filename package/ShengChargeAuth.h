@@ -24,7 +24,9 @@ enum {
     ChargeAdapterSvid, ChargePdo2, ChargeAdapterIdValue, ChargeApdoMax, ChargePowerMax,
     ChargeFastMode, ChargeQuickType, ChargePpsPtf, ChargePump1Ok, ChargePump2Ok,
     ChargePump1Current, ChargePump2Current, ChargePumpVoltage, ChargePumpBatteryVoltage,
-    ChargeGaugeFast, ChargeVdmVersion, ChargeVdmVoltage, ChargeVdmTemperature, ChargeDiagnosticCount
+    ChargeGaugeFast, ChargeVdmVersion, ChargeVdmVoltage, ChargeVdmTemperature,
+    ChargeFg1Ibatt, ChargeFg2Ibatt, ChargeDieTemp, ChargeSlaveDieTemp, ChargeConnTemp,
+    ChargeDiagnosticCount
 };
 typedef struct {
     void (*random)(void *, uint32_t);
