@@ -199,6 +199,7 @@ def main() -> None:
             icon_env = icon_job.setdefault('EnvironmentVariables', {})
             icon_env['FORCE_SOFTWARE_RENDERER'] = '0'
             icon_env['CI_ENABLE_METAL_GPU'] = '0'
+            icon_env['CI_ENABLE_MPS'] = '0'
         # Allow spaceattributiond to load without ADT /filesystems/e-apfs so iPad Storage category sizing runs.
         sa_key = '/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist'
         sa_job = merged.get('LaunchDaemons', {}).get(sa_key)

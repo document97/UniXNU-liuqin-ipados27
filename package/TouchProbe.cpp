@@ -1045,7 +1045,51 @@ static void touchThread(void *, wait_result_t) {
         uint64_t esdAt = 0, reenableDelayTicks = 0;
         nanoseconds_to_absolutetime(150000000ull, &reenableDelayTicks);
         uint64_t liftGuardTicks = 0;
-        nanoseconds_to_absolutetime(50000000ull, &liftGuardTicks);   // 50 ms safety poll while fingers are down
+        nanoseconds_to_absolutetime(50000000ull, &liftGuardTicks);    // 50 ms safety poll while fingers/pen are active
+        uint64_t idleGuardTicks = 0;
+        nanoseconds_to_absolutetime(500000000ull, &idleGuardTicks);   // 500 ms watchdog poll so missed IRQs never hang touch
+        uint64_t penStaleTicks = 0;
+        nanoseconds_to_absolutetime(250000000ull, &penStaleTicks);    // 250 ms pen-leave watchdog so prevPenRange can never lock out fingers
+        uint64_t reloadBackoffTicks = 0;
+        nanoseconds_to_absolutetime(1000000000ull, &reloadBackoffTicks);
+        uint64_t lastReloadAttempt = 0;
+        uint64_t lastPenActiveTicks = 0;
+        unsigned consecutiveBusErrs = 0;
+        unsigned idleHealthTicks = 0;
+        bool needFwReload = false;
+        auto reloadTouchFirmware = [&](const char *reason, bool engReset) -> bool {
+            if (!hasActiveFw) return false;
+            const uint64_t now = mach_absolute_time();
+            if (lastReloadAttempt != 0 && (now - lastReloadAttempt) < reloadBackoffTicks) return false;
+            lastReloadAttempt = now;
+            if (prevCount > 0) {publish(0, nullptr); prevCount = 0;}
+            if (prevPenRange) {publishPen(0, 0, lastPenX, lastPenY, 0, 0, 0, 0); prevPenRange = false;}
+            IOSleep(15);
+            if (engReset) {
+                (void)nvt_write_byte(&s->chip, 0x7FFF80, 0x5A);
+                IOSleep(11);
+            }
+            s->chip.reset_retries = 60;
+            const int wr = nvt_download_firmware(&s->chip, &activeFw);
+            struct nvt_fw_info wakeInfo = {};
+            const int ir = (wr == 0) ? nvt_get_fw_info(&s->chip, &wakeInfo) : wr;
+            if (wr == 0 && penWanted) enablePen(*s);
+            if (gTouchPin) {
+                gTouchPin[0xc / 4] = 0;
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+            IOLog("liuqin touch: reload(%s) dl=%d fw_info=%d ver=0x%02x pid=0x%04x\n",
+                  reason, wr, ir, wakeInfo.fw_ver, wakeInfo.pid);
+            if (wr == 0) {
+                needFwReload = false;
+                needPenReenable = false;
+                consecutiveBusErrs = 0;
+                idleHealthTicks = 0;
+                return true;
+            }
+            needFwReload = true;
+            return false;
+        };
         // NT36532 hardware coordinate packet at event_buf: 108 bytes (10 fingers x 6 bytes + 5 trailer + 43-byte pen payload at +65).
         // nvt_read() strips the SPI address+dummy bytes, so slot i sits at pkt[6*i] (offset 0, not 1).
         constexpr size_t kCoordPacketLen = 108;
@@ -1053,30 +1097,40 @@ static void touchThread(void *, wait_result_t) {
         (void)touchUs;
         (void)recordPaths;
         for (;;) {
+            bool wokeByTimeout = false;
             if (irqArmed) {
-                if (prevCount > 0 || prevPenRange) assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, mach_absolute_time() + liftGuardTicks);
-                else assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
+                const uint32_t beforeIrq = seen;
+                const uint64_t guard = (prevCount > 0 || prevPenRange || needFwReload) ? liftGuardTicks : idleGuardTicks;
+                assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, mach_absolute_time() + guard);
                 if (gTouchIrqEvents != seen || __atomic_load_n(&gDisplayWakeSeq, __ATOMIC_ACQUIRE) != seenWake) clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
                 seen = gTouchIrqEvents;
+                wokeByTimeout = (seen == beforeIrq);
             }
             const uint32_t curWake = __atomic_load_n(&gDisplayWakeSeq, __ATOMIC_ACQUIRE);
             if (curWake != seenWake) {
                 seenWake = curWake;
-                if (prevCount > 0) {publish(0, nullptr); prevCount = 0;}
-                if (prevPenRange) {publishPen(0, 0, lastPenX, lastPenY, 0, 0, 0, 0); prevPenRange = false;}
-                if (hasActiveFw) {
-                    IOSleep(15);
-                    s->chip.reset_retries = 60;
-                    const int wr = nvt_download_firmware(&s->chip, &activeFw);
-                    struct nvt_fw_info wakeInfo = {};
-                    const int ir = (wr == 0) ? nvt_get_fw_info(&s->chip, &wakeInfo) : wr;
-                    if (wr == 0 && penWanted) enablePen(*s);
-                    IOLog("liuqin touch: post-display-wake reload=%d fw_info=%d ver=0x%02x pid=0x%04x\n",
-                          wr, ir, wakeInfo.fw_ver, wakeInfo.pid);
-                }
+                lastReloadAttempt = 0;   // allow immediate reload on display wake
+                reloadTouchFirmware("display-wake", false);
+                seen = gTouchIrqEvents;
+                if ((rd32(s->tlmmIrq.va, 4) & 1) == 0) continue;
+            }
+            if (needFwReload) {
+                reloadTouchFirmware("retry", true);
                 seen = gTouchIrqEvents;
                 continue;
+            }
+            // Periodic liveness probe while idle (every ~2 s): catches silent TDDI SRAM reset that emits 0x00/0xFF instead of 0x77 ESD.
+            if (wokeByTimeout && prevCount == 0 && !prevPenRange && ++idleHealthTicks >= 4) {
+                idleHealthTicks = 0;
+                struct nvt_fw_info chk = {};
+                if (nvt_get_fw_info(&s->chip, &chk) != 0 || chk.fw_ver == 0) {
+                    reloadTouchFirmware("fw-dead", true);
+                    seen = gTouchIrqEvents;
+                    continue;
+                }
+            } else if (!wokeByTimeout) {
+                idleHealthTicks = 0;
             }
             native_touch_cost[0] = native_touch_cost[0] + 1;
             native_touch_loop_step = 1;
@@ -1090,9 +1144,13 @@ static void touchThread(void *, wait_result_t) {
             const size_t pktLen = penWanted ? 108u : 65u;
             if (nvt_read(&s->chip, s->chip.map->event_buf, pkt, pktLen)) {
                 fail(11, NVT_ERR_BUS);
+                if (++consecutiveBusErrs >= 3) {
+                    reloadTouchFirmware("bus-err", true);
+                }
                 IOSleep(10);
                 continue;
             }
+            consecutiveBusErrs = 0;
             touchCostAdd(7, readAt);
             native_touch_cost[4] = native_touch_cost[4] + 1;
             native_touch_loop_step = 5;
@@ -1104,11 +1162,18 @@ static void touchThread(void *, wait_result_t) {
             for (unsigned q = 0; q < 6; ++q) if (pkt[q] != 0x77) {esd = false; break;}
             if (esd) {
                 ++s->bad;
+                if (prevCount > 0) {
+                    publish(0, nullptr);
+                    prevCount = 0;
+                }
                 if (prevPenRange) {
                     publishPen(0, 0, lastPenX, lastPenY, 0, 0, 0, 0);
                     prevPenRange = false;
                 }
-                if (penWanted) {needPenReenable = true; esdAt = mach_absolute_time();}
+                if (!reloadTouchFirmware("esd", true)) {
+                    if (penWanted) {needPenReenable = true; esdAt = mach_absolute_time();}
+                }
+                seen = gTouchIrqEvents;
                 continue;
             }
             if (needPenReenable && penWanted && mach_absolute_time() - esdAt >= reenableDelayTicks) {
@@ -1180,6 +1245,7 @@ static void touchThread(void *, wait_result_t) {
                         }
                         lastPenX = scaledX;
                         lastPenY = scaledY;
+                        if (inRange != 0) lastPenActiveTicks = mach_absolute_time();
                         if (inRange || prevPenRange) {
                             publishPen(inRange, touch, scaledX, scaledY, pressure, safeTiltX, safeTiltY, btns);
                             prevPenRange = (inRange != 0);
@@ -1194,6 +1260,12 @@ static void touchThread(void *, wait_result_t) {
                         IOLog("liuqin pen: unknown fmt=%02x raw=%02x %02x %02x %02x %02x %02x %02x %02x\n",
                               fmt, pen[0], pen[1], pen[2], pen[3], pen[4], pen[5], pen[6], pen[7]);
                     }
+                }
+                // Guard against stuck prevPenRange (missed 0xFF leave packet or stray/rejected 0x01) permanently blocking finger touches.
+                if (prevPenRange && (mach_absolute_time() - lastPenActiveTicks) >= penStaleTicks) {
+                    publishPen(0, 0, lastPenX, lastPenY, 0, 0, 0, 0);
+                    prevPenRange = false;
+                    native_pen_diag[4] = native_pen_diag[4] + 1;
                 }
             }
             for (unsigned i = 0; i < 10 && n < NVT_SLOTS; ++i) {
@@ -1245,7 +1317,7 @@ static void touchThread(void *, wait_result_t) {
             }
             touchCostAdd(8, processAt);
             native_touch_cost[5] = native_touch_cost[5] + 1;
-            if ((++tick & 15) == 0) rows(*s);
+            if ((++tick & 255) == 0) rows(*s);
             if (!irqArmed) IOSleep(pollOnly ? 4 : 8);
         }
     } while (0);

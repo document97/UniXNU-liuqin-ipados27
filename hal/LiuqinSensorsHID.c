@@ -16,6 +16,7 @@
 #include <objc/runtime.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -350,14 +351,16 @@ install_coremotion_hooks(void)
     if ((m = class_getInstanceMethod(mgr, sel_registerName("startDeviceOrientationUpdatesPrivateToQueue:withHandler:")))) {
         method_setImplementation(m, (IMP)cm_start_updates);
         hooked |= 1u << 3;
-    } else if ((m = class_getInstanceMethod(mgr, sel_registerName("startDeviceOrientationUpdatesToQueue:withHandler:")))) {
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("startDeviceOrientationUpdatesToQueue:withHandler:")))) {
         method_setImplementation(m, (IMP)cm_start_updates);
         hooked |= 1u << 4;
     }
     if ((m = class_getInstanceMethod(mgr, sel_registerName("stopDeviceOrientationUpdatesPrivate")))) {
         method_setImplementation(m, (IMP)cm_stop_updates);
         hooked |= 1u << 5;
-    } else if ((m = class_getInstanceMethod(mgr, sel_registerName("stopDeviceOrientationUpdates")))) {
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("stopDeviceOrientationUpdates")))) {
         method_setImplementation(m, (IMP)cm_stop_updates);
         hooked |= 1u << 6;
     }
@@ -1669,6 +1672,7 @@ pen_thread(void *ctx)
 {
     IOHIDEventSystemClientRef client = (IOHIDEventSystemClientRef)ctx;
     pthread_setname_np("LiuqinStylusHID");
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     g_pen_diag.stage = 1u;
     g_pen_diag.polar_api = (pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation != NULL) ? 1u : 0u;
     push_pen_diag();
@@ -1731,13 +1735,13 @@ pen_thread(void *ctx)
             continue;
         }
         if (wseq == last_seq) {
-            usleep(in_touch ? 4000 : (in_range ? 8000 : 20000));
+            usleep(in_touch ? 1000 : (in_range ? 2000 : 5000));
             continue;
         }
 
         struct liuqin_pen_batch batch;
         if (!read_pen_batch(pen_mib, pen_mib_len, has_pen_mib, &batch)) {
-            usleep(in_touch ? 4000 : (in_range ? 8000 : 20000));
+            usleep(in_touch ? 1000 : (in_range ? 2000 : 5000));
             continue;
         }
 
@@ -1759,7 +1763,7 @@ pen_thread(void *ctx)
                 cur->range != prev.range ||
                 cur->touch != prev.touch ||
                 cur->buttons != prev.buttons;
-            if (transition) {
+            if (transition || cur->touch) {
                 if (send_pen_event(stylus, cur, have_prev ? &prev : NULL)) {
                     g_pen_diag.dispatched++;
                     if (g_pen_diag.stage < 3u) {
@@ -1769,60 +1773,62 @@ pen_thread(void *ctx)
                 } else {
                     g_pen_diag.refused++;
                 }
-                if (log_budget > 0) {
-                    --log_budget;
-                    os_log_error(OS_LOG_DEFAULT,
-                        "LiuqinSensorsHID: [pen] rng=%u tch=%u xy=%d,%d p=%u tilt=%d,%d btn=%u disp=%u ref=%u",
-                        cur->range, cur->touch, cur->x, cur->y, cur->pressure,
-                        cur->tilt_x, cur->tilt_y, cur->buttons, g_pen_diag.dispatched, g_pen_diag.refused);
-                }
-                const uint8_t prev_btn = have_prev ? prev.buttons : 0u;
-                const uint8_t pressed = (uint8_t)(cur->buttons & (uint8_t)~prev_btn);
-                const uint8_t released = (uint8_t)(prev_btn & (uint8_t)~cur->buttons);
-                if ((pressed & 0x01u) && (now_ms - last_tap_ms >= 250.0)) {
-                    bool tap_sent = send_pen_double_tap(stylus, cur->time);
-                    last_tap_ms = now_ms;
-                    if (tap_sent) {
-                        g_pen_diag.dispatched++;
-                    } else {
-                        g_pen_diag.refused++;
-                    }
-                    if (tap_log_budget > 0) {
-                        --tap_log_budget;
+                if (transition) {
+                    if (log_budget > 0) {
+                        --log_budget;
                         os_log_error(OS_LOG_DEFAULT,
-                            "LiuqinSensorsHID: [pen] btn1(0x01) -> double-tap(250) sent=%d",
-                            (int)tap_sent);
+                            "LiuqinSensorsHID: [pen] rng=%u tch=%u xy=%d,%d p=%u tilt=%d,%d btn=%u disp=%u ref=%u",
+                            cur->range, cur->touch, cur->x, cur->y, cur->pressure,
+                            cur->tilt_x, cur->tilt_y, cur->buttons, g_pen_diag.dispatched, g_pen_diag.refused);
                     }
-                }
-                if ((pressed & 0x02u) && !squeeze_active && (now_ms - last_squeeze_ms >= 200.0)) {
-                    bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_BEGAN);
-                    squeeze_active = true;
-                    last_squeeze_ms = now_ms;
-                    if (sq_sent) {
-                        g_pen_diag.dispatched++;
-                    } else {
-                        g_pen_diag.refused++;
+                    const uint8_t prev_btn = have_prev ? prev.buttons : 0u;
+                    const uint8_t pressed = (uint8_t)(cur->buttons & (uint8_t)~prev_btn);
+                    const uint8_t released = (uint8_t)(prev_btn & (uint8_t)~cur->buttons);
+                    if ((pressed & 0x01u) && (now_ms - last_tap_ms >= 250.0)) {
+                        bool tap_sent = send_pen_double_tap(stylus, cur->time);
+                        last_tap_ms = now_ms;
+                        if (tap_sent) {
+                            g_pen_diag.dispatched++;
+                        } else {
+                            g_pen_diag.refused++;
+                        }
+                        if (tap_log_budget > 0) {
+                            --tap_log_budget;
+                            os_log_error(OS_LOG_DEFAULT,
+                                "LiuqinSensorsHID: [pen] btn1(0x01) -> double-tap(250) sent=%d",
+                                (int)tap_sent);
+                        }
                     }
-                    if (tap_log_budget > 0) {
-                        --tap_log_budget;
-                        os_log_error(OS_LOG_DEFAULT,
-                            "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) began sent=%d",
-                            (int)sq_sent);
+                    if ((pressed & 0x02u) && !squeeze_active && (now_ms - last_squeeze_ms >= 200.0)) {
+                        bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_BEGAN);
+                        squeeze_active = true;
+                        last_squeeze_ms = now_ms;
+                        if (sq_sent) {
+                            g_pen_diag.dispatched++;
+                        } else {
+                            g_pen_diag.refused++;
+                        }
+                        if (tap_log_budget > 0) {
+                            --tap_log_budget;
+                            os_log_error(OS_LOG_DEFAULT,
+                                "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) began sent=%d",
+                                (int)sq_sent);
+                        }
                     }
-                }
-                if ((released & 0x02u) && squeeze_active) {
-                    bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_ENDED);
-                    squeeze_active = false;
-                    if (sq_sent) {
-                        g_pen_diag.dispatched++;
-                    } else {
-                        g_pen_diag.refused++;
-                    }
-                    if (tap_log_budget > 0) {
-                        --tap_log_budget;
-                        os_log_error(OS_LOG_DEFAULT,
-                            "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) ended sent=%d",
-                            (int)sq_sent);
+                    if ((released & 0x02u) && squeeze_active) {
+                        bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_ENDED);
+                        squeeze_active = false;
+                        if (sq_sent) {
+                            g_pen_diag.dispatched++;
+                        } else {
+                            g_pen_diag.refused++;
+                        }
+                        if (tap_log_budget > 0) {
+                            --tap_log_budget;
+                            os_log_error(OS_LOG_DEFAULT,
+                                "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) ended sent=%d",
+                                (int)sq_sent);
+                        }
                     }
                 }
                 prev = *cur;
@@ -1838,18 +1844,12 @@ pen_thread(void *ctx)
         }
 
         if (has_pending) {
-            bool emit = false;
-            if (pending.touch) {
-                emit = (now_ms - last_move_ms >= 8.0);
-            } else {
-                const int dx = abs(pending.x - prev.x);
-                const int dy = abs(pending.y - prev.y);
-                const int dtx = abs((int)pending.tilt_x - (int)prev.tilt_x);
-                const int dty = abs((int)pending.tilt_y - (int)prev.tilt_y);
-                const bool moved = (dx >= 6 || dy >= 6 || dtx >= 2 || dty >= 2);
-                emit = moved && (now_ms - last_move_ms >= 16.0);
-            }
-            if (emit) {
+            const int dx = abs(pending.x - prev.x);
+            const int dy = abs(pending.y - prev.y);
+            const int dtx = abs((int)pending.tilt_x - (int)prev.tilt_x);
+            const int dty = abs((int)pending.tilt_y - (int)prev.tilt_y);
+            const bool moved = (dx >= 3 || dy >= 3 || dtx >= 1 || dty >= 1);
+            if (moved && (now_ms - last_move_ms >= 6.0)) {
                 if (send_pen_event(stylus, &pending, have_prev ? &prev : NULL)) {
                     g_pen_diag.dispatched++;
                 } else {
@@ -1863,7 +1863,7 @@ pen_thread(void *ctx)
             }
         }
 
-        usleep(in_touch ? 4000 : (in_range ? 8000 : 20000));
+        usleep(in_touch ? 1000 : (in_range ? 2000 : 5000));
     }
     return NULL;
 }

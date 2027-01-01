@@ -735,6 +735,7 @@ compile_c(board_dir / 'NvtFirmwareTm.c', board_dir / 'NvtFirmwareTm.o')
 board_objects.append(board_dir / 'NvtFirmwareTm.o')
 slpi_fs_candidates = [
     Path(os.environ['LIUQIN_SENSORS_FS']) if os.environ.get('LIUQIN_SENSORS_FS') else None,
+    DEVICE / 'firmware/liuqin-sensors-fs.zsf1',
     DEVICE.parent / 'macvm-cache/liuqin-sensors-fs.zsf1',
     DEVICE.parent / 'artifacts/liuqin-sensors-fs.zsf1',
 ]

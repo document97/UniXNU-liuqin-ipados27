@@ -83,8 +83,8 @@ static void install(IORegistryEntry *) {}
 #else
 enum {kSlots=256,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
 enum : uint32_t {kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
-// 48 panel pixels of 1800 x 2880 (Xiaomi Pad 6 Pro liuqin portrait panel), in the driver's normalised IOFixed coordinates.
-static const int32_t kEdgeX=48*65536/1800,kEdgeY=48*65536/2880;
+// 64 panel pixels of 1800 x 2880 (Xiaomi Pad 6 Pro liuqin portrait panel), in the driver's normalised IOFixed coordinates.
+static const int32_t kEdgeX=64*65536/1800,kEdgeY=64*65536/2880;
 #if __has_feature(ptrauth_calls)
 static void (*originalDispatch)(IOService *,OSObject *,IOOptionBits);
 #else

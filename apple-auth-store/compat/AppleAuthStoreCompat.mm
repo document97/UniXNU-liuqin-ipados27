@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -99,6 +100,7 @@ static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
+static bool g_is_spaceattributiond = false;
 static bool g_is_passd = false;
 static bool g_is_itunescloudd = false;
 static bool g_is_fp_guard_only = false;
@@ -19112,16 +19114,298 @@ hook_st_space_free_bytes(id self, SEL _cmd)
 	return orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
 }
 
+static unsigned long long
+rw_fs_used_bytes(const char *path)
+{
+	struct statfs st;
+	if (path == NULL || statfs(path, &st) != 0 || st.f_bsize == 0 || st.f_blocks < st.f_bfree) {
+		return 0ULL;
+	}
+	return (unsigned long long)(st.f_blocks - st.f_bfree) * (unsigned long long)st.f_bsize;
+}
+
+static bool
+rw_sa_app_size_read(id appSize, unsigned long long *outFixed, unsigned long long *outData)
+{
+	if (appSize == nil) {
+		return false;
+	}
+	SEL sFixed = sel_registerName("fixedSize");
+	SEL sData = sel_registerName("dataSize");
+	if (![appSize respondsToSelector:sFixed] || ![appSize respondsToSelector:sData]) {
+		return false;
+	}
+	unsigned long long f = ((unsigned long long (*)(id, SEL))objc_msgSend)(appSize, sFixed);
+	unsigned long long d = ((unsigned long long (*)(id, SEL))objc_msgSend)(appSize, sData);
+	if (outFixed != NULL) *outFixed = f;
+	if (outData != NULL) *outData = d;
+	return true;
+}
+
+static bool
+rw_sa_app_size_write(id appSize, unsigned long long fixedSz, unsigned long long dataSz)
+{
+	if (appSize == nil) {
+		return false;
+	}
+	SEL sSetFixed = sel_registerName("setFixedSize:");
+	SEL sSetData = sel_registerName("setDataSize:");
+	if (![appSize respondsToSelector:sSetFixed] || ![appSize respondsToSelector:sSetData]) {
+		return false;
+	}
+	((void (*)(id, SEL, unsigned long long))objc_msgSend)(appSize, sSetFixed, fixedSz);
+	((void (*)(id, SEL, unsigned long long))objc_msgSend)(appSize, sSetData, dataSz);
+	return true;
+}
+
+static bool
+rw_sa_key_contains(id key, const char *needle)
+{
+	if (key == nil || needle == NULL) {
+		return false;
+	}
+	if ([key isKindOfClass:[NSString class]]) {
+		const char *s = [(NSString *)key UTF8String];
+		return s != NULL && strstr(s, needle) != NULL;
+	}
+	if ([key isKindOfClass:[NSSet class]]) {
+		for (id elem in (NSSet *)key) {
+			if ([elem isKindOfClass:[NSString class]]) {
+				const char *s = [(NSString *)elem UTF8String];
+				if (s != NULL && strstr(s, needle) != NULL) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+static unsigned long long
+rw_dir_disk_bytes(const char *path, int maxDepth, size_t *budget)
+{
+	if (path == NULL || *path == '\0' || maxDepth < 0 || budget == NULL || *budget == 0) {
+		return 0ULL;
+	}
+	DIR *d = opendir(path);
+	if (d == NULL) {
+		return 0ULL;
+	}
+	int dfd = dirfd(d);
+	unsigned long long total = 0ULL;
+	struct dirent *ent = NULL;
+	while (*budget > 0 && (ent = readdir(d)) != NULL) {
+		const char *name = ent->d_name;
+		if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+			continue;
+		}
+		(*budget)--;
+		struct stat st;
+		if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+			continue;
+		}
+		if (S_ISLNK(st.st_mode)) {
+			continue;
+		}
+		if (S_ISREG(st.st_mode)) {
+			unsigned long long sz = st.st_blocks > 0
+			    ? (unsigned long long)st.st_blocks * 512ULL
+			    : (unsigned long long)st.st_size;
+			total += sz;
+		} else if (S_ISDIR(st.st_mode) && maxDepth > 0) {
+			char child[1024];
+			int n = snprintf(child, sizeof(child), "%s/%s", path, name);
+			if (n > 0 && (size_t)n < sizeof(child)) {
+				total += rw_dir_disk_bytes(child, maxDepth - 1, budget);
+			}
+		}
+	}
+	closedir(d);
+	return total;
+}
+
+static bool
+rw_is_core_media_bundle(NSString *bid)
+{
+	static const char *const kCore[] = {
+		"com.apple.mobileslideshow",
+		"com.apple.MobileSMS",
+		"com.apple.mobilemail",
+		"com.apple.iBooks",
+		"com.apple.Music",
+		"com.apple.podcasts",
+		"com.apple.tv",
+		"com.apple.DocumentsApp",
+		"com.apple.VoiceMemos",
+		"com.apple.mobilesafari",
+	};
+	const char *s = [bid UTF8String];
+	if (s == NULL) return false;
+	for (size_t i = 0; i < sizeof(kCore) / sizeof(kCore[0]); i++) {
+		if (strcmp(s, kCore[i]) == 0) return true;
+	}
+	return false;
+}
+
+static unsigned long long
+rw_extra_media_bytes_for_bundle(NSString *bid, size_t *budget)
+{
+	const char *s = [bid UTF8String];
+	if (s == NULL) return 0ULL;
+	if (strcmp(s, "com.apple.mobileslideshow") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Media/DCIM", 10, budget) +
+		    rw_dir_disk_bytes("/private/var/mobile/Media/PhotoData", 10, budget);
+	}
+	if (strcmp(s, "com.apple.MobileSMS") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Library/SMS", 10, budget);
+	}
+	if (strcmp(s, "com.apple.mobilemail") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Library/Mail", 10, budget);
+	}
+	if (strcmp(s, "com.apple.iBooks") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Media/Books", 10, budget);
+	}
+	if (strcmp(s, "com.apple.Music") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Media/iTunes_Control/Music", 10, budget) +
+		    rw_dir_disk_bytes("/private/var/mobile/Media/Purchases", 10, budget);
+	}
+	if (strcmp(s, "com.apple.VoiceMemos") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Media/Recordings", 10, budget);
+	}
+	if (strcmp(s, "com.apple.DocumentsApp") == 0) {
+		return rw_dir_disk_bytes("/private/var/mobile/Media/Downloads", 10, budget);
+	}
+	return 0ULL;
+}
+
+static pthread_mutex_t g_sa_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary *g_sa_scan_cache = nil;
+static int64_t g_sa_scan_ts_sec = 0;
+
+static NSDictionary *
+rw_scan_installed_apps_disk_usage(void)
+{
+	struct timespec ts;
+	int64_t nowSec = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? (int64_t)ts.tv_sec : 0;
+	pthread_mutex_lock(&g_sa_scan_mu);
+	if (g_sa_scan_cache != nil && nowSec > 0 && (nowSec - g_sa_scan_ts_sec) < 15) {
+		NSDictionary *cached = g_sa_scan_cache;
+		pthread_mutex_unlock(&g_sa_scan_mu);
+		return cached;
+	}
+	pthread_mutex_unlock(&g_sa_scan_mu);
+
+	Class recCls = objc_getClass("LSApplicationRecord");
+	SEL sEnum = sel_registerName("enumeratorWithOptions:");
+	if (recCls == Nil || ![recCls respondsToSelector:sEnum]) {
+		return nil;
+	}
+	id enumerator = ((id (*)(Class, SEL, unsigned long long))objc_msgSend)(recCls, sEnum, 0ULL);
+	if (enumerator == nil) {
+		return nil;
+	}
+
+	SEL sBid = sel_registerName("bundleIdentifier");
+	SEL sUrl = sel_registerName("URL");
+	SEL sDataUrl = sel_registerName("dataContainerURL");
+	SEL sGrpUrls = sel_registerName("groupContainerURLs");
+	SEL sAppTags = sel_registerName("appTags");
+	SEL sIsPlace = sel_registerName("isPlaceholder");
+
+	NSMutableDictionary *out = [NSMutableDictionary dictionary];
+	NSMutableSet *seenGroups = [NSMutableSet set];
+	size_t budget = 250000u;
+
+	for (id rec in (id<NSFastEnumeration>)enumerator) {
+		if (budget == 0) break;
+		if (![rec respondsToSelector:sBid]) continue;
+		NSString *bid = ((id (*)(id, SEL))objc_msgSend)(rec, sBid);
+		if (![bid isKindOfClass:[NSString class]] || [bid length] == 0) continue;
+		if ([rec respondsToSelector:sIsPlace] && ((bool (*)(id, SEL))objc_msgSend)(rec, sIsPlace)) {
+			continue;
+		}
+		bool coreMedia = rw_is_core_media_bundle(bid);
+		if (!coreMedia && [rec respondsToSelector:sAppTags]) {
+			id tags = ((id (*)(id, SEL))objc_msgSend)(rec, sAppTags);
+			if ([tags isKindOfClass:[NSArray class]] && [(NSArray *)tags containsObject:@"hidden"]) {
+				continue;
+			}
+		}
+		unsigned long long fixedBytes = 0ULL;
+		bool bundleOnVar = false;
+		if ([rec respondsToSelector:sUrl]) {
+			NSURL *burl = ((id (*)(id, SEL))objc_msgSend)(rec, sUrl);
+			if ([burl isKindOfClass:[NSURL class]]) {
+				NSString *bp = [burl path];
+				if ([bp isKindOfClass:[NSString class]] && [bp length] > 1) {
+					const char *cbp = [bp UTF8String];
+					if (cbp != NULL) {
+						bundleOnVar = (strncmp(cbp, "/private/var/", 13) == 0 || strncmp(cbp, "/var/", 5) == 0);
+						fixedBytes = rw_dir_disk_bytes(cbp, 14, &budget);
+					}
+				}
+			}
+		}
+		unsigned long long dataBytes = 0ULL;
+		if ([rec respondsToSelector:sDataUrl]) {
+			NSURL *durl = ((id (*)(id, SEL))objc_msgSend)(rec, sDataUrl);
+			if ([durl isKindOfClass:[NSURL class]]) {
+				NSString *dp = [durl path];
+				if ([dp isKindOfClass:[NSString class]] && [dp length] > 1) {
+					const char *cdp = [dp UTF8String];
+					if (cdp != NULL) {
+						dataBytes += rw_dir_disk_bytes(cdp, 14, &budget);
+					}
+				}
+			}
+		}
+		if ([rec respondsToSelector:sGrpUrls]) {
+			id gdict = ((id (*)(id, SEL))objc_msgSend)(rec, sGrpUrls);
+			if ([gdict isKindOfClass:[NSDictionary class]]) {
+				for (id gk in (NSDictionary *)gdict) {
+					NSURL *gurl = ((NSDictionary *)gdict)[gk];
+					if (![gurl isKindOfClass:[NSURL class]]) continue;
+					NSString *gp = [gurl path];
+					if (![gp isKindOfClass:[NSString class]] || [gp length] <= 1) continue;
+					if ([seenGroups containsObject:gp]) continue;
+					[seenGroups addObject:gp];
+					const char *cgp = [gp UTF8String];
+					if (cgp != NULL) {
+						dataBytes += rw_dir_disk_bytes(cgp, 12, &budget);
+					}
+				}
+			}
+		}
+		dataBytes += rw_extra_media_bytes_for_bundle(bid, &budget);
+		if (fixedBytes + dataBytes > 0ULL) {
+			out[bid] = @[ @(fixedBytes), @(dataBytes), @(bundleOnVar ? 1 : 0) ];
+		}
+	}
+
+	NSDictionary *snap = [out copy];
+	pthread_mutex_lock(&g_sa_scan_mu);
+	g_sa_scan_cache = snap;
+	g_sa_scan_ts_sec = nowSec;
+	pthread_mutex_unlock(&g_sa_scan_mu);
+	return snap;
+}
+
 static void
-rw_fix_sa_results_ivars(id res)
+rw_fix_sa_results_ivars(id res, bool scanDisk)
 {
 	if (res == nil) {
 		return;
 	}
 	unsigned long long fixed = rw_compute_fixed_total_disk_cap();
-	if (fixed < 20000000000ULL) {
-		return;
-	}
+	id systemApp = nil;
+	id systemDataApp = nil;
+	id appDataObj = nil;
+	id zeroSizeAppsObj = nil;
+	Ivar appDataIvar = NULL;
+	Ivar swuDetailsIvar = NULL;
+	unsigned long long diskUsed = 0ULL;
+	unsigned long long totalPurgeable = 0ULL;
+	int64_t *rawSysDataPtr = NULL;
 	Class nsObjCls = [NSObject class];
 	for (Class cls = object_getClass(res); cls != Nil && cls != nsObjCls; cls = class_getSuperclass(cls)) {
 		unsigned int icnt = 0;
@@ -19129,23 +19413,253 @@ rw_fix_sa_results_ivars(id res)
 		for (unsigned int i = 0; i < icnt && ivars != NULL; i++) {
 			const char *iname = ivar_getName(ivars[i]);
 			const char *itype = ivar_getTypeEncoding(ivars[i]);
-			if (iname == NULL || itype == NULL || (itype[0] != 'q' && itype[0] != 'Q')) {
+			if (iname == NULL || itype == NULL) {
 				continue;
 			}
-			if (strcasestr(iname, "capacity") == NULL && strcasestr(iname, "total") == NULL) {
-				continue;
-			}
-			int64_t *ptr = (int64_t *)((uint8_t *)(__bridge void *)res + ivar_getOffset(ivars[i]));
-			int64_t oldv = *ptr;
-			if (oldv > 0LL && oldv < 20000000000LL) {
-				*ptr = (int64_t)fixed;
-				if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
-					rw_log("unixnu_auth[Preferences]: SAAppSizerResults ivar %s %lld -> %llu\n",
-					    iname, oldv, fixed);
+			if (itype[0] == 'q' || itype[0] == 'Q') {
+				int64_t *ptr = (int64_t *)((uint8_t *)(__bridge void *)res + ivar_getOffset(ivars[i]));
+				if (strcmp(iname, "_diskCapacity") == 0) {
+					int64_t oldv = *ptr;
+					if (fixed >= 20000000000ULL && oldv > 0LL && oldv < 20000000000LL) {
+						*ptr = (int64_t)fixed;
+						if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+							rw_log("unixnu_auth[%s]: SAAppSizerResults _diskCapacity %lld -> %llu\n",
+							    g_proc, oldv, fixed);
+						}
+					}
+				} else if (strcmp(iname, "_diskUsed") == 0) {
+					diskUsed = *(uint64_t *)ptr;
+				} else if (strcmp(iname, "_totalPurgeableDataSize") == 0) {
+					totalPurgeable = *(uint64_t *)ptr;
+				} else if (strcmp(iname, "_rawSystemDataSize") == 0) {
+					rawSysDataPtr = ptr;
+				}
+			} else if (itype[0] == '@') {
+				if (strcmp(iname, "_systemApp") == 0) {
+					systemApp = object_getIvar(res, ivars[i]);
+				} else if (strcmp(iname, "_systemDataApp") == 0) {
+					systemDataApp = object_getIvar(res, ivars[i]);
+				} else if (strcmp(iname, "_appData") == 0) {
+					appDataObj = object_getIvar(res, ivars[i]);
+					appDataIvar = ivars[i];
+				} else if (strcmp(iname, "_softwareUpdateDetails") == 0) {
+					swuDetailsIvar = ivars[i];
+				} else if (strcmp(iname, "_zeroSizeApps") == 0) {
+					zeroSizeAppsObj = object_getIvar(res, ivars[i]);
 				}
 			}
 		}
 		if (ivars != NULL) free(ivars);
+	}
+
+	unsigned long long rootUsed = rw_fs_used_bytes("/");
+	unsigned long long varUsed = rw_fs_used_bytes("/private/var");
+	bool mutated = false;
+
+	/* 1. Fix iPadOS 0 KB: spaceattributiond fails on missing /private/preboot volume and drops / used size. */
+	unsigned long long sysFixed = 0ULL, sysData = 0ULL;
+	unsigned long long effectiveSysBytes = 0ULL;
+	if (systemApp != nil && rw_sa_app_size_read(systemApp, &sysFixed, &sysData)) {
+		effectiveSysBytes = sysFixed + sysData;
+		if (effectiveSysBytes == 0ULL && rootUsed > 0ULL) {
+			if (rw_sa_app_size_write(systemApp, rootUsed, 0ULL)) {
+				effectiveSysBytes = rootUsed;
+				mutated = true;
+				if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("unixnu_auth[%s]: SAAppSizerResults _systemApp (iPadOS) 0 -> %llu\n", g_proc, rootUsed);
+				}
+			}
+		}
+	}
+
+	/* 2. Remove bogus whole-volume SoftwareUpdate entry (>=80% of /private/var) and inspect existing apps. */
+	unsigned long long existingVisibleAppBytes = 0ULL;
+	bool appDataUsesStringKeys = false;
+	NSMutableDictionary *mutAppData = nil;
+	if (appDataObj != nil && [appDataObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *appDict = (NSDictionary *)appDataObj;
+		NSMutableArray *keysToRemove = nil;
+		for (id k in appDict) {
+			if ([k isKindOfClass:[NSString class]]) {
+				appDataUsesStringKeys = true;
+			}
+			id szObj = appDict[k];
+			unsigned long long af = 0ULL, ad = 0ULL;
+			if (!rw_sa_app_size_read(szObj, &af, &ad)) {
+				continue;
+			}
+			unsigned long long tot = af + ad;
+			if (rw_sa_key_contains(k, "SoftwareUpdate")) {
+				if (varUsed > 0ULL && tot >= (varUsed * 80ULL) / 100ULL) {
+					(void)rw_sa_app_size_write(szObj, 0ULL, 0ULL);
+					if (keysToRemove == nil) keysToRemove = [NSMutableArray array];
+					[keysToRemove addObject:k];
+					if (swuDetailsIvar != NULL) {
+						object_setIvar(res, swuDetailsIvar, @{});
+					}
+					mutated = true;
+					if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+						rw_log("unixnu_auth[%s]: SAAppSizerResults removed bogus SWU volume size %llu\n", g_proc, tot);
+					}
+				}
+				continue;
+			}
+			if (rw_sa_key_contains(k, "fakeapp.System")) {
+				if (!rw_sa_key_contains(k, "SystemData") && tot == 0ULL && effectiveSysBytes > 0ULL) {
+					(void)rw_sa_app_size_write(szObj, effectiveSysBytes, 0ULL);
+					mutated = true;
+				}
+				continue;
+			}
+			if (rw_sa_key_contains(k, "SystemData")) {
+				continue;
+			}
+			existingVisibleAppBytes += tot;
+		}
+		if (keysToRemove != nil && [keysToRemove count] > 0) {
+			mutAppData = [appDict mutableCopy];
+			[mutAppData removeObjectsForKeys:keysToRemove];
+		}
+	}
+
+	/* 3. When running as root in spaceattributiond and APFSIOC_DIR_STATS_OP left apps at 0 KB,
+	 *    populate real per-app and media sizes directly from LSApplicationRecord + fstatat walk. */
+	unsigned long long varAccountedAppBytes = existingVisibleAppBytes;
+	if (scanDisk && existingVisibleAppBytes == 0ULL) {
+		NSDictionary *scanned = rw_scan_installed_apps_disk_usage();
+		Class saSizeCls = objc_getClass("SAAppSize");
+		if (scanned != nil && [scanned count] > 0 && saSizeCls != Nil) {
+			if (mutAppData == nil) {
+				mutAppData = (appDataObj != nil && [appDataObj isKindOfClass:[NSDictionary class]])
+				    ? [(NSDictionary *)appDataObj mutableCopy]
+				    : [NSMutableDictionary dictionary];
+			}
+			SEL sSetVendor = sel_registerName("setVendorName:");
+			unsigned int populatedCnt = 0u;
+			for (NSString *bid in scanned) {
+				NSArray *vals = scanned[bid];
+				if (![vals isKindOfClass:[NSArray class]] || [vals count] < 3) continue;
+				unsigned long long fSz = [vals[0] unsignedLongLongValue];
+				unsigned long long dSz = [vals[1] unsignedLongLongValue];
+				bool onVar = [vals[2] boolValue];
+				if (fSz + dSz == 0ULL) continue;
+
+				id keyObj = appDataUsesStringKeys ? (id)bid : (id)[NSSet setWithObject:bid];
+				id szObj = mutAppData[keyObj];
+				if (szObj == nil) {
+					szObj = [[saSizeCls alloc] init];
+					if (szObj == nil) continue;
+					if ([bid hasPrefix:@"com.apple."] && [szObj respondsToSelector:sSetVendor]) {
+						((void (*)(id, SEL, id))objc_msgSend)(szObj, sSetVendor, @"Apple");
+					}
+					mutAppData[keyObj] = szObj;
+				}
+				if (rw_sa_app_size_write(szObj, fSz, dSz)) {
+					populatedCnt++;
+					varAccountedAppBytes += (onVar ? fSz : 0ULL) + dSz;
+					if (zeroSizeAppsObj != nil && [zeroSizeAppsObj isKindOfClass:[NSMutableArray class]]) {
+						[(NSMutableArray *)zeroSizeAppsObj removeObject:bid];
+						[(NSMutableArray *)zeroSizeAppsObj removeObject:keyObj];
+					}
+				}
+			}
+			if (populatedCnt > 0u) {
+				mutated = true;
+				if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("unixnu_auth[%s]: SAAppSizerResults populated %u apps (varAppBytes=%llu)\n",
+					    g_proc, populatedCnt, varAccountedAppBytes);
+				}
+			}
+		}
+	}
+
+	if (mutAppData != nil) {
+		SEL sSetAppData = sel_registerName("setAppData:");
+		if ([res respondsToSelector:sSetAppData]) {
+			((void (*)(id, SEL, id))objc_msgSend)(res, sSetAppData, [mutAppData copy]);
+		} else if (appDataIvar != NULL) {
+			object_setIvar(res, appDataIvar, [mutAppData copy]);
+		}
+	}
+
+	/* 4. Reconcile System Data so iPadOS + Apps + System Data == netUsed. */
+	unsigned long long netUsed = (diskUsed > totalPurgeable) ? (diskUsed - totalPurgeable) : diskUsed;
+	if (systemDataApp != nil && netUsed > 0ULL) {
+		unsigned long long sdFixed = 0ULL, sdData = 0ULL;
+		if (rw_sa_app_size_read(systemDataApp, &sdFixed, &sdData)) {
+			unsigned long long curSd = sdFixed + sdData;
+			int64_t rawSd = rawSysDataPtr != NULL ? *rawSysDataPtr : 0LL;
+			unsigned long long accounted = effectiveSysBytes + varAccountedAppBytes;
+			bool clampedOneGiB = (curSd == 1073741824ULL && netUsed > accounted + 1073741824ULL);
+			if (rawSd < 0LL || clampedOneGiB || mutated) {
+				unsigned long long targetSd = (netUsed > accounted) ? (netUsed - accounted) : 1073741824ULL;
+				if (rw_sa_app_size_write(systemDataApp, targetSd, 0ULL)) {
+					if (rawSysDataPtr != NULL) {
+						*rawSysDataPtr = (int64_t)targetSd;
+					}
+					if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+						rw_log("unixnu_auth[%s]: SAAppSizerResults _systemDataApp %llu -> %llu (netUsed=%llu sys=%llu varApps=%llu)\n",
+						    g_proc, curSd, targetSd, netUsed, effectiveSysBytes, varAccountedAppBytes);
+					}
+				}
+			}
+		}
+	}
+}
+
+static void (*orig_sa_encode_coder)(id, SEL, id);
+static void
+hook_sa_encode_coder(id self, SEL _cmd, id coder)
+{
+	if (g_is_spaceattributiond) {
+		rw_fix_sa_results_ivars(self, true);
+	}
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_sa_encode_coder, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, coder);
+	}
+}
+
+static volatile int g_sa_hook_installed = 0;
+static volatile int g_sa_in_add_image_reg = 0;
+static volatile int g_sa_rehook_armed = 0;
+
+static void
+install_spaceattributiond_hooks(void)
+{
+	if (!g_is_spaceattributiond || __atomic_load_n(&g_sa_hook_installed, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	Class saCls = objc_getClass("SAAppSizerResults");
+	if (saCls != Nil) {
+		int hooked = 0;
+		if (rw_method_matches_sig(saCls, "encodeWithCoder:", 'v', '\0', 3u) &&
+		    rw_method_arg_matches(saCls, "encodeWithCoder:", 2u, '@', '\0') &&
+		    rw_hook_method("SAAppSizerResults", "encodeWithCoder:", false,
+		        (IMP)hook_sa_encode_coder, (IMP *)&orig_sa_encode_coder)) {
+			hooked++;
+		}
+		__atomic_store_n(&g_sa_hook_installed, 1, __ATOMIC_RELEASE);
+		rw_log("unixnu_auth[spaceattributiond]: SAAppSizerResults hooks armed (%d)\n", hooked);
+	}
+}
+
+static void
+unixnu_sa_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_sa_in_add_image_reg, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&g_sa_hook_installed, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_sa_rehook_armed, 1, __ATOMIC_ACQ_REL) == 0) {
+		dispatch_async(rw_rehook_queue(), ^{
+			__atomic_store_n(&g_sa_rehook_armed, 0, __ATOMIC_RELEASE);
+			if (__atomic_load_n(&g_sa_hook_installed, __ATOMIC_ACQUIRE) == 0) {
+				install_spaceattributiond_hooks();
+			}
+		});
 	}
 }
 
@@ -19157,7 +19671,7 @@ hook_sa_init_coder(__attribute__((ns_consumed)) id self, SEL _cmd, id coder)
 	rw_objc_init1_fn_t orig_fn = __atomic_load_n(&orig_sa_init_coder, __ATOMIC_ACQUIRE);
 	id r = orig_fn != NULL ? orig_fn(self, _cmd, coder) : self;
 	if (r != nil) {
-		rw_fix_sa_results_ivars(r);
+		rw_fix_sa_results_ivars(r, false);
 	}
 	return r;
 }
@@ -19166,7 +19680,7 @@ static long long (*orig_sa_disk_cap)(id, SEL);
 static long long
 hook_sa_disk_cap(id self, SEL _cmd)
 {
-	rw_fix_sa_results_ivars(self);
+	rw_fix_sa_results_ivars(self, false);
 	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_sa_disk_cap, __ATOMIC_ACQUIRE);
 	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
 	if (sz > 0LL && sz < 20000000000LL) {
@@ -19358,8 +19872,8 @@ install_storage_hooks(void)
 		        (IMP)hook_st_space_used_bytes, (IMP *)&orig_st_space_used_bytes)) {
 			hooked++;
 		}
-		if (rw_method_matches_sig(spaceCls, "availBytes", 'q', 'Q', 2u) &&
-		    rw_hook_method("STStorageSpace", "availBytes", false,
+		if (rw_method_matches_sig(spaceCls, "availableBytes", 'q', 'Q', 2u) &&
+		    rw_hook_method("STStorageSpace", "availableBytes", false,
 		        (IMP)hook_st_space_avail_bytes, (IMP *)&orig_st_space_avail_bytes)) {
 			hooked++;
 		}
@@ -19399,11 +19913,468 @@ install_storage_hooks(void)
 	}
 }
 
+/* Preferences 56x56 px (28pt@2x) Settings sidebar icon repair:
+ * On Adreno NativeMetal + iPadOS 27 IconRendering, 56x56 px graphic-variant cache entries
+ * (Wi-Fi, Bluetooth, Battery, About, etc.) render completely transparent while 120x120 px
+ * (60pt@2x) variants populate cleanly. Detect all-transparent <=44pt icons in Preferences,
+ * fetch the populated 60pt@2x variant, and downscale cleanly to exact 28pt@2x dimensions. */
+struct rw_cgsize {
+	double width;
+	double height;
+};
+struct rw_cgrect {
+	double x;
+	double y;
+	double width;
+	double height;
+};
+
+typedef void *(*rw_cg_cs_rgb_fn_t)(void);
+typedef void (*rw_cg_cs_rel_fn_t)(void *);
+typedef void *(*rw_cg_bmp_create_fn_t)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
+typedef void (*rw_cg_set_interp_fn_t)(void *, int);
+typedef void (*rw_cg_draw_img_fn_t)(void *, struct rw_cgrect, void *);
+typedef void *(*rw_cg_ctx_img_fn_t)(void *);
+typedef void (*rw_cg_ctx_rel_fn_t)(void *);
+typedef size_t (*rw_cg_img_dim_fn_t)(void *);
+typedef void (*rw_cg_img_rel_fn_t)(void *);
+
+static rw_cg_cs_rgb_fn_t g_cg_cs_rgb = NULL;
+static rw_cg_cs_rel_fn_t g_cg_cs_rel = NULL;
+static rw_cg_bmp_create_fn_t g_cg_bmp_create = NULL;
+static rw_cg_set_interp_fn_t g_cg_set_interp = NULL;
+static rw_cg_draw_img_fn_t g_cg_draw_img = NULL;
+static rw_cg_ctx_img_fn_t g_cg_ctx_img = NULL;
+static rw_cg_ctx_rel_fn_t g_cg_ctx_rel = NULL;
+static rw_cg_img_dim_fn_t g_cg_img_w = NULL;
+static rw_cg_img_dim_fn_t g_cg_img_h = NULL;
+static rw_cg_img_rel_fn_t g_cg_img_rel = NULL;
+static volatile int g_cg_syms_state = 0; /* 0=uninit, 1=ready, -1=unavailable */
+
+static bool
+rw_ensure_cg_syms(void)
+{
+	int st = __atomic_load_n(&g_cg_syms_state, __ATOMIC_ACQUIRE);
+	if (st != 0) {
+		return st == 1;
+	}
+	g_cg_cs_rgb = (rw_cg_cs_rgb_fn_t)dlsym(RTLD_DEFAULT, "CGColorSpaceCreateDeviceRGB");
+	g_cg_cs_rel = (rw_cg_cs_rel_fn_t)dlsym(RTLD_DEFAULT, "CGColorSpaceRelease");
+	g_cg_bmp_create = (rw_cg_bmp_create_fn_t)dlsym(RTLD_DEFAULT, "CGBitmapContextCreate");
+	g_cg_set_interp = (rw_cg_set_interp_fn_t)dlsym(RTLD_DEFAULT, "CGContextSetInterpolationQuality");
+	g_cg_draw_img = (rw_cg_draw_img_fn_t)dlsym(RTLD_DEFAULT, "CGContextDrawImage");
+	g_cg_ctx_img = (rw_cg_ctx_img_fn_t)dlsym(RTLD_DEFAULT, "CGBitmapContextCreateImage");
+	g_cg_ctx_rel = (rw_cg_ctx_rel_fn_t)dlsym(RTLD_DEFAULT, "CGContextRelease");
+	g_cg_img_w = (rw_cg_img_dim_fn_t)dlsym(RTLD_DEFAULT, "CGImageGetWidth");
+	g_cg_img_h = (rw_cg_img_dim_fn_t)dlsym(RTLD_DEFAULT, "CGImageGetHeight");
+	g_cg_img_rel = (rw_cg_img_rel_fn_t)dlsym(RTLD_DEFAULT, "CGImageRelease");
+	bool ok = (g_cg_cs_rgb && g_cg_cs_rel && g_cg_bmp_create && g_cg_set_interp &&
+	    g_cg_draw_img && g_cg_ctx_img && g_cg_ctx_rel && g_cg_img_w && g_cg_img_h && g_cg_img_rel);
+	__atomic_store_n(&g_cg_syms_state, ok ? 1 : -1, __ATOMIC_RELEASE);
+	return ok;
+}
+
+static bool
+rw_cgimage_is_all_transparent(void *cgImg)
+{
+	if (cgImg == NULL || !rw_ensure_cg_syms()) {
+		return false;
+	}
+	size_t w = g_cg_img_w(cgImg);
+	size_t h = g_cg_img_h(cgImg);
+	if (w == 0 || h == 0) {
+		return true;
+	}
+	size_t rw = w > 64 ? 64 : w;
+	size_t rh = h > 64 ? 64 : h;
+	uint8_t *buf = (uint8_t *)calloc(rw * rh, 4u);
+	if (buf == NULL) {
+		return false;
+	}
+	void *cs = g_cg_cs_rgb();
+	if (cs == NULL) {
+		free(buf);
+		return false;
+	}
+	/* kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12) = 0x4001 */
+	void *ctx = g_cg_bmp_create(buf, rw, rh, 8u, rw * 4u, cs, 0x4001u);
+	g_cg_cs_rel(cs);
+	if (ctx == NULL) {
+		free(buf);
+		return false;
+	}
+	struct rw_cgrect rect = { 0.0, 0.0, (double)rw, (double)rh };
+	g_cg_draw_img(ctx, rect, cgImg);
+	g_cg_ctx_rel(ctx);
+	bool allZero = true;
+	size_t n = rw * rh;
+	for (size_t i = 0; i < n; i++) {
+		if (buf[i * 4u + 3u] != 0u) {
+			allZero = false;
+			break;
+		}
+	}
+	free(buf);
+	return allZero;
+}
+
+static void *
+rw_cgimage_downscale(void *cgImg, size_t dstW, size_t dstH)
+{
+	if (cgImg == NULL || !rw_ensure_cg_syms()) {
+		return NULL;
+	}
+	if (dstW < 16u) dstW = 16u;
+	if (dstH < 16u) dstH = 16u;
+	if (dstW > 256u) dstW = 256u;
+	if (dstH > 256u) dstH = 256u;
+	void *cs = g_cg_cs_rgb();
+	if (cs == NULL) {
+		return NULL;
+	}
+	void *ctx = g_cg_bmp_create(NULL, dstW, dstH, 8u, dstW * 4u, cs, 0x4001u);
+	g_cg_cs_rel(cs);
+	if (ctx == NULL) {
+		return NULL;
+	}
+	g_cg_set_interp(ctx, 3); /* kCGInterpolationHigh */
+	struct rw_cgrect rect = { 0.0, 0.0, (double)dstW, (double)dstH };
+	g_cg_draw_img(ctx, rect, cgImg);
+	void *outImg = g_cg_ctx_img(ctx);
+	g_cg_ctx_rel(ctx);
+	return outImg;
+}
+
+typedef id (*rw_objc_alloc_fn_t)(Class, SEL) __attribute__((ns_returns_retained));
+typedef id (*rw_objc_init_cg_scale_fn_t)(__attribute__((ns_consumed)) id, SEL, void *, double)
+    __attribute__((ns_returns_retained));
+
+static id
+rw_wrap_cgimage_as_ifimage(id origImg, void *cgImg, double scale)
+{
+	if (cgImg == NULL) {
+		return nil;
+	}
+	SEL sInit = sel_registerName("initWithCGImage:scale:");
+	if (origImg != nil) {
+		Class origCls = object_getClass(origImg);
+		if (origCls != Nil && [origCls instancesRespondToSelector:sInit]) {
+			id obj = ((rw_objc_alloc_fn_t)objc_msgSend)(origCls, sel_registerName("alloc"));
+			if (obj != nil) {
+				id wrapped = ((rw_objc_init_cg_scale_fn_t)objc_msgSend)(obj, sInit, cgImg, scale);
+				if (wrapped != nil) {
+					return wrapped;
+				}
+			}
+		}
+	}
+	static const char *const kImgClasses[] = { "IFConcreteImage", "ISImage", "IFImage" };
+	for (size_t i = 0; i < sizeof(kImgClasses) / sizeof(kImgClasses[0]); i++) {
+		Class cls = objc_getClass(kImgClasses[i]);
+		if (cls != Nil && [cls instancesRespondToSelector:sInit]) {
+			id obj = ((rw_objc_alloc_fn_t)objc_msgSend)(cls, sel_registerName("alloc"));
+			if (obj != nil) {
+				id wrapped = ((rw_objc_init_cg_scale_fn_t)objc_msgSend)(obj, sInit, cgImg, scale);
+				if (wrapped != nil) {
+					return wrapped;
+				}
+			}
+		}
+	}
+	return nil;
+}
+
+static __thread int g_in_pref_icon_hook = 0;
+static volatile int g_pref_icon_fix_log_cnt = 0;
+
+static id
+rw_maybe_fix_transparent_icon(id iconObj, id origDesc, id origImg, id (*origFn)(id, SEL, id), SEL origSel)
+{
+	if (!g_is_preferences || iconObj == nil || origDesc == nil || !rw_ensure_cg_syms()) {
+		return origImg;
+	}
+	SEL sSize = sel_registerName("size");
+	SEL sSetSize = sel_registerName("setSize:");
+	SEL sScale = sel_registerName("scale");
+	SEL sCGImage = sel_registerName("CGImage");
+	if (![origDesc respondsToSelector:sSize] || ![origDesc respondsToSelector:sSetSize] ||
+	    ![origDesc respondsToSelector:@selector(copyWithZone:)]) {
+		return origImg;
+	}
+	struct rw_cgsize sz = ((struct rw_cgsize (*)(id, SEL))objc_msgSend)(origDesc, sSize);
+	if (!(sz.width > 0.5 && sz.width <= 44.0 && sz.height > 0.5 && sz.height <= 44.0)) {
+		return origImg;
+	}
+	void *cg = (origImg != nil && [origImg respondsToSelector:sCGImage])
+	    ? ((void *(*)(id, SEL))objc_msgSend)(origImg, sCGImage)
+	    : NULL;
+	if (cg != NULL && !rw_cgimage_is_all_transparent(cg)) {
+		return origImg;
+	}
+
+	id desc60 = [origDesc copy];
+	if (desc60 == nil) {
+		return origImg;
+	}
+	struct rw_cgsize sz60 = { 60.0, 60.0 };
+	((void (*)(id, SEL, struct rw_cgsize))objc_msgSend)(desc60, sSetSize, sz60);
+
+	id img60 = nil;
+	g_in_pref_icon_hook++;
+	SEL sPrep = sel_registerName("prepareImageForDescriptor:");
+	if ([iconObj respondsToSelector:sPrep]) {
+		img60 = ((id (*)(id, SEL, id))objc_msgSend)(iconObj, sPrep, desc60);
+	}
+	if (img60 == nil && origFn != NULL) {
+		img60 = origFn(iconObj, origSel, desc60);
+	}
+	g_in_pref_icon_hook--;
+
+	void *cg60 = (img60 != nil && [img60 respondsToSelector:sCGImage])
+	    ? ((void *(*)(id, SEL))objc_msgSend)(img60, sCGImage)
+	    : NULL;
+	if (cg60 == NULL || rw_cgimage_is_all_transparent(cg60)) {
+		return origImg;
+	}
+	double scale = [origDesc respondsToSelector:sScale]
+	    ? ((double (*)(id, SEL))objc_msgSend)(origDesc, sScale)
+	    : 2.0;
+	if (scale < 1.0 || scale > 4.0) {
+		scale = 2.0;
+	}
+	size_t dstW = (size_t)(sz.width * scale + 0.5);
+	size_t dstH = (size_t)(sz.height * scale + 0.5);
+	void *scaledCG = rw_cgimage_downscale(cg60, dstW, dstH);
+	if (scaledCG == NULL) {
+		return origImg;
+	}
+	id wrapped = rw_wrap_cgimage_as_ifimage(origImg, scaledCG, scale);
+	g_cg_img_rel(scaledCG);
+	if (wrapped != nil) {
+		if (__atomic_fetch_add(&g_pref_icon_fix_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("unixnu_auth[Preferences]: repaired transparent %.0fx%.0f@%.0fx icon via 60pt fallback\n",
+			    sz.width, sz.height, scale);
+		}
+		return wrapped;
+	}
+	return origImg;
+}
+
+static id (*orig_isicon_img_for_img_desc)(id, SEL, id);
+static id
+hook_isicon_img_for_img_desc(id self, SEL _cmd, id desc)
+{
+	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_isicon_img_for_img_desc, __ATOMIC_ACQUIRE);
+	id img = orig_fn != NULL ? orig_fn(self, _cmd, desc) : nil;
+	if (g_in_pref_icon_hook > 0) {
+		return img;
+	}
+	return rw_maybe_fix_transparent_icon(self, desc, img, orig_fn, _cmd);
+}
+
+static id (*orig_isicon_prep_img_for_desc)(id, SEL, id);
+static id
+hook_isicon_prep_img_for_desc(id self, SEL _cmd, id desc)
+{
+	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_isicon_prep_img_for_desc, __ATOMIC_ACQUIRE);
+	id img = orig_fn != NULL ? orig_fn(self, _cmd, desc) : nil;
+	if (g_in_pref_icon_hook > 0) {
+		return img;
+	}
+	return rw_maybe_fix_transparent_icon(self, desc, img, orig_fn, _cmd);
+}
+
+static id (*orig_isicon_img_for_desc)(id, SEL, id);
+static id
+hook_isicon_img_for_desc(id self, SEL _cmd, id desc)
+{
+	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_isicon_img_for_desc, __ATOMIC_ACQUIRE);
+	id img = orig_fn != NULL ? orig_fn(self, _cmd, desc) : nil;
+	if (g_in_pref_icon_hook > 0) {
+		return img;
+	}
+	return rw_maybe_fix_transparent_icon(self, desc, img, orig_fn, _cmd);
+}
+
+typedef void (^rw_isicon_comp_t)(id);
+static void (*orig_isicon_get_img_comp)(id, SEL, id, rw_isicon_comp_t);
+static void
+hook_isicon_get_img_comp(id self, SEL _cmd, id desc, rw_isicon_comp_t completion)
+{
+	void (*orig_fn)(id, SEL, id, rw_isicon_comp_t) = __atomic_load_n(&orig_isicon_get_img_comp, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return;
+	}
+	if (g_in_pref_icon_hook > 0 || !g_is_preferences || desc == nil || completion == nil ||
+	    ![desc respondsToSelector:@selector(copyWithZone:)]) {
+		orig_fn(self, _cmd, desc, completion);
+		return;
+	}
+	id iconRef = self;
+	id descCopy = [desc copy];
+	rw_isicon_comp_t userComp = [completion copy];
+	rw_isicon_comp_t wrappedComp = ^(id img) {
+		id finalImg = img;
+		if (g_in_pref_icon_hook == 0) {
+			finalImg = rw_maybe_fix_transparent_icon(iconRef, descCopy, img, NULL, NULL);
+		}
+		if (userComp != nil) {
+			userComp(finalImg);
+		}
+	};
+	orig_fn(self, _cmd, desc, wrappedComp);
+}
+
+static id (*orig_isconc_img_for_img_desc)(id, SEL, id);
+static id
+hook_isconc_img_for_img_desc(id self, SEL _cmd, id desc)
+{
+	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_isconc_img_for_img_desc, __ATOMIC_ACQUIRE);
+	id img = orig_fn != NULL ? orig_fn(self, _cmd, desc) : nil;
+	if (g_in_pref_icon_hook > 0) {
+		return img;
+	}
+	return rw_maybe_fix_transparent_icon(self, desc, img, orig_fn, _cmd);
+}
+
+static id (*orig_isconc_prep_img_for_desc)(id, SEL, id);
+static id
+hook_isconc_prep_img_for_desc(id self, SEL _cmd, id desc)
+{
+	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_isconc_prep_img_for_desc, __ATOMIC_ACQUIRE);
+	id img = orig_fn != NULL ? orig_fn(self, _cmd, desc) : nil;
+	if (g_in_pref_icon_hook > 0) {
+		return img;
+	}
+	return rw_maybe_fix_transparent_icon(self, desc, img, orig_fn, _cmd);
+}
+
+static id (*orig_isconc_img_for_desc)(id, SEL, id);
+static id
+hook_isconc_img_for_desc(id self, SEL _cmd, id desc)
+{
+	id (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_isconc_img_for_desc, __ATOMIC_ACQUIRE);
+	id img = orig_fn != NULL ? orig_fn(self, _cmd, desc) : nil;
+	if (g_in_pref_icon_hook > 0) {
+		return img;
+	}
+	return rw_maybe_fix_transparent_icon(self, desc, img, orig_fn, _cmd);
+}
+
+static void (*orig_isconc_get_img_comp)(id, SEL, id, rw_isicon_comp_t);
+static void
+hook_isconc_get_img_comp(id self, SEL _cmd, id desc, rw_isicon_comp_t completion)
+{
+	void (*orig_fn)(id, SEL, id, rw_isicon_comp_t) = __atomic_load_n(&orig_isconc_get_img_comp, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return;
+	}
+	if (g_in_pref_icon_hook > 0 || !g_is_preferences || desc == nil || completion == nil ||
+	    ![desc respondsToSelector:@selector(copyWithZone:)]) {
+		orig_fn(self, _cmd, desc, completion);
+		return;
+	}
+	id iconRef = self;
+	id descCopy = [desc copy];
+	rw_isicon_comp_t userComp = [completion copy];
+	rw_isicon_comp_t wrappedComp = ^(id img) {
+		id finalImg = img;
+		if (g_in_pref_icon_hook == 0) {
+			finalImg = rw_maybe_fix_transparent_icon(iconRef, descCopy, img, NULL, NULL);
+		}
+		if (userComp != nil) {
+			userComp(finalImg);
+		}
+	};
+	orig_fn(self, _cmd, desc, wrappedComp);
+}
+
+static bool
+rw_subclass_overrides_sel(Class subCls, Class superCls, const char *selName)
+{
+	if (subCls == Nil || superCls == Nil || selName == NULL) {
+		return false;
+	}
+	SEL s = sel_registerName(selName);
+	Method subM = class_getInstanceMethod(subCls, s);
+	Method supM = class_getInstanceMethod(superCls, s);
+	return subM != NULL && subM != supM;
+}
+
+static void
+install_preferences_icon_hooks(void)
+{
+	if (!g_is_preferences) {
+		return;
+	}
+	static bool done_isicon = false;
+	Class isCls = objc_getClass("ISIcon");
+	if (!done_isicon && isCls != Nil) {
+		done_isicon = true;
+		int hooked = 0;
+		if (rw_method_matches_sig(isCls, "imageForImageDescriptor:", '@', '\0', 3u) &&
+		    rw_method_arg_matches(isCls, "imageForImageDescriptor:", 2u, '@', '\0') &&
+		    rw_hook_method("ISIcon", "imageForImageDescriptor:", false,
+		        (IMP)hook_isicon_img_for_img_desc, (IMP *)&orig_isicon_img_for_img_desc)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(isCls, "prepareImageForDescriptor:", '@', '\0', 3u) &&
+		    rw_method_arg_matches(isCls, "prepareImageForDescriptor:", 2u, '@', '\0') &&
+		    rw_hook_method("ISIcon", "prepareImageForDescriptor:", false,
+		        (IMP)hook_isicon_prep_img_for_desc, (IMP *)&orig_isicon_prep_img_for_desc)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(isCls, "imageForDescriptor:", '@', '\0', 3u) &&
+		    rw_method_arg_matches(isCls, "imageForDescriptor:", 2u, '@', '\0') &&
+		    rw_hook_method("ISIcon", "imageForDescriptor:", false,
+		        (IMP)hook_isicon_img_for_desc, (IMP *)&orig_isicon_img_for_desc)) {
+			hooked++;
+		}
+		if (rw_method_matches_sig(isCls, "getImageForImageDescriptor:completion:", 'v', '\0', 4u) &&
+		    rw_hook_method("ISIcon", "getImageForImageDescriptor:completion:", false,
+		        (IMP)hook_isicon_get_img_comp, (IMP *)&orig_isicon_get_img_comp)) {
+			hooked++;
+		}
+		Class concCls = objc_getClass("ISConcreteIcon");
+		if (concCls != Nil) {
+			if (rw_subclass_overrides_sel(concCls, isCls, "imageForImageDescriptor:") &&
+			    rw_method_matches_sig(concCls, "imageForImageDescriptor:", '@', '\0', 3u) &&
+			    rw_method_arg_matches(concCls, "imageForImageDescriptor:", 2u, '@', '\0') &&
+			    rw_hook_method("ISConcreteIcon", "imageForImageDescriptor:", false,
+			        (IMP)hook_isconc_img_for_img_desc, (IMP *)&orig_isconc_img_for_img_desc)) {
+				hooked++;
+			}
+			if (rw_subclass_overrides_sel(concCls, isCls, "prepareImageForDescriptor:") &&
+			    rw_method_matches_sig(concCls, "prepareImageForDescriptor:", '@', '\0', 3u) &&
+			    rw_method_arg_matches(concCls, "prepareImageForDescriptor:", 2u, '@', '\0') &&
+			    rw_hook_method("ISConcreteIcon", "prepareImageForDescriptor:", false,
+			        (IMP)hook_isconc_prep_img_for_desc, (IMP *)&orig_isconc_prep_img_for_desc)) {
+				hooked++;
+			}
+			if (rw_subclass_overrides_sel(concCls, isCls, "imageForDescriptor:") &&
+			    rw_method_matches_sig(concCls, "imageForDescriptor:", '@', '\0', 3u) &&
+			    rw_method_arg_matches(concCls, "imageForDescriptor:", 2u, '@', '\0') &&
+			    rw_hook_method("ISConcreteIcon", "imageForDescriptor:", false,
+			        (IMP)hook_isconc_img_for_desc, (IMP *)&orig_isconc_img_for_desc)) {
+				hooked++;
+			}
+			if (rw_subclass_overrides_sel(concCls, isCls, "getImageForImageDescriptor:completion:") &&
+			    rw_method_matches_sig(concCls, "getImageForImageDescriptor:completion:", 'v', '\0', 4u) &&
+			    rw_hook_method("ISConcreteIcon", "getImageForImageDescriptor:completion:", false,
+			        (IMP)hook_isconc_get_img_comp, (IMP *)&orig_isconc_get_img_comp)) {
+				hooked++;
+			}
+		}
+		rw_log("unixnu_auth[Preferences]: ISIcon transparent-56px repair hooks armed (%d)\n", hooked);
+	}
+}
+
 static void
 install_payment_sheet_hooks(void)
 {
 	if (g_is_preferences) {
 		install_storage_hooks();
+		install_preferences_icon_hooks();
 	}
 	if (g_is_payment_angel) {
 		static bool done_pk_glyph = false;
@@ -19550,6 +20521,7 @@ rw_install_all_objc_hooks(void)
 	if (g_is_preferences) {
 		install_anisette_hooks();
 		install_storage_hooks();
+		install_preferences_icon_hooks();
 		install_non_sep_biometrics_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
@@ -19842,6 +20814,7 @@ unixnu_apple_auth_store_init(void)
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 	g_is_preferences = rw_proc_is_preferences_only(g_proc);
+	g_is_spaceattributiond = (strcmp(g_proc, "spaceattributiond") == 0);
 	g_is_passd = rw_proc_is_passd_only(g_proc);
 	g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
 	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
@@ -19858,6 +20831,17 @@ unixnu_apple_auth_store_init(void)
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
 	g_is_nehelper = (strcmp(g_proc, "nehelper") == 0);
 	g_wants_vfx = false;
+	if (g_is_spaceattributiond) {
+		install_spaceattributiond_hooks();
+		if (__atomic_load_n(&g_sa_hook_installed, __ATOMIC_ACQUIRE) == 0) {
+			(void)rw_rehook_queue();
+			__atomic_store_n(&g_sa_in_add_image_reg, 1, __ATOMIC_RELEASE);
+			_dyld_register_func_for_add_image(unixnu_sa_image_added);
+			__atomic_store_n(&g_sa_in_add_image_reg, 0, __ATOMIC_RELEASE);
+		}
+		rw_log("unixnu_auth[spaceattributiond]: loaded (storage_sizer_compat=1)\n");
+		return;
+	}
 	if (g_is_mad) {
 		install_mad_hooks();
 		return;

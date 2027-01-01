@@ -303,7 +303,12 @@ class ShengBattery : public IOPMPowerSource {
         const uint64_t until = __atomic_load_n(&gAdspWakeHoldUntilMs, __ATOMIC_ACQUIRE);
         const bool inGrace = until != 0ULL && chargeNowMs() < until;
         const bool usbOnline = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0;
-        const int32_t want = (external || usbOnline || (!externalKnown && inGrace) || inGrace) ? 1 : 0;
+        uint32_t uGen = 0u, uStatus = 0u;
+        const bool ucsiConn = qcom_ucsi_connection && qcom_ucsi_connection(&uGen, &uStatus) &&
+                              (((uStatus >> 19) & 1u) != 0u);
+        const bool cpActive = ((bm.valid >> BmFastchgMode) & 1u) && bm.value[BmFastchgMode] != 0;
+        const bool cableHeld = !usbDisconnected && (wallLatched || lastExternal || ucsiConn || cpActive);
+        const int32_t want = (external || usbOnline || cableHeld || (!externalKnown && inGrace) || inGrace) ? 1 : 0;
         __atomic_store_n(&native_charger_online_hold, want, __ATOMIC_RELEASE);
     }
     void stepThermal(const ShengBatterySnapshot &s) {
@@ -331,7 +336,7 @@ class ShengBattery : public IOPMPowerSource {
         in.board_valid = 0u;  // liuqin board NTCs not mapped; falls back cleanly to ADSP battery_mc
         in.usb_mc = SHENG_CT_TEMP_NONE;
         in.usb_valid = 0u;
-        const bool effectiveExternal = s.external || (!usbDisconnected && lastExternal);
+        const bool effectiveExternal = s.external || (!usbDisconnected && (lastExternal || wallLatched));
         in.external = effectiveExternal ? 1u : 0u;
         in.panel_off = panelOff ? 1u : 0u;
         in.gpu_busy_pm = 0u;
@@ -391,11 +396,14 @@ class ShengBattery : public IOPMPowerSource {
         const unsigned fccMa = (((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0)
                                ? (unsigned)(bm.value[BmChargeCurrent] / 1000)
                                : (unsigned)(thermal.applied_fcc_ua / 1000u);
+        const bool effExternal = s.external || (!usbDisconnected && (lastExternal || wallLatched));
+        const int curUsbMv = ((bm.valid >> BmUsbVoltage) & 1u) ? (bm.value[BmUsbVoltage] / 1000) : 0;
+        const bool unplugTransient = (curUsbMv < 4000) && (fastchgMode <= 0) && (s.current_ma <= 0);
         bool peakUpdated = false;
-        if (s.external && s.current_ma > peakChargeMa) { peakChargeMa = s.current_ma; peakUpdated = true; }
-        if (s.external && powerMax > peakPowerMaxW) { peakPowerMaxW = powerMax; peakUpdated = true; }
-        if (s.external && fastchgMode > peakFastchgMode) { peakFastchgMode = fastchgMode; peakUpdated = true; }
-        if (s.external && !isPcUsbDataPort() && (realType >= 2 || powerMax > 33 || pdAuth != 0u)) {
+        if (effExternal && s.current_ma > peakChargeMa) { peakChargeMa = s.current_ma; peakUpdated = true; }
+        if (effExternal && powerMax > peakPowerMaxW) { peakPowerMaxW = powerMax; peakUpdated = true; }
+        if (effExternal && fastchgMode > peakFastchgMode) { peakFastchgMode = fastchgMode; peakUpdated = true; }
+        if (effExternal && !unplugTransient && !isPcUsbDataPort() && (realType >= 2 || powerMax > 33 || pdAuth != 0u)) {
             wallLatched = true;
             if (pdAuth > peakPdAuth) { peakPdAuth = pdAuth; peakUpdated = true; }
             const int32_t nextAuthState = (auth.state != ChargeIdle || lastWallAuthState < 0)
@@ -597,21 +605,22 @@ class ShengBattery : public IOPMPowerSource {
     void publish() {
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
-        syncSleepHold(s.source_known != 0, s.external != 0);
+        const bool cpActive = ((bm.valid >> BmFastchgMode) & 1u) && bm.value[BmFastchgMode] != 0;
+        const bool effExternal = s.external || (!usbDisconnected && (lastExternal || wallLatched || cpActive));
+        syncSleepHold(s.source_known != 0, effExternal);
         setBatteryInstalled(s.present);
         if (s.source_known) {
-            setExternalConnected(s.external);
-            setExternalChargeCapable(s.external);
+            setExternalConnected(effExternal);
+            setExternalChargeCapable(effExternal);
             // iPadOS powerd reads AppleRawExternalConnected to allow displayed battery % to rise while charging.
-            flag("AppleRawExternalConnected", s.external);
-            const bool effExternal = s.external || (!usbDisconnected && lastExternal);
+            flag("AppleRawExternalConnected", effExternal);
             if (effExternal != lastExternal) {
                 lastExternal = effExternal;
                 if (refresh) refresh->setTimeoutMS(refreshIntervalMs());
             }
         }
-        if (s.source_known && s.status_known) setIsCharging(s.charging);
-        setAtWarnLevel(s.present && !s.external && s.percent <= 10);
+        if (s.source_known && s.status_known) setIsCharging(effExternal && (s.charging || cpActive));
+        setAtWarnLevel(s.present && !effExternal && s.percent <= 10);
         setAtCriticalLevel(s.critical);
         setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);

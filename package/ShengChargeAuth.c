@@ -572,17 +572,20 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         memcpy(a->expected, digest, 32);
         memset(key, 0, sizeof key); memset(message, 0, sizeof message); memset(digest, 0, sizeof digest);
         if (!a->adapter_verified) {a->result = -74; a->errors++;}
-        a->state = ChargeVerified;
+        /* Verified liuqin 67W MiPPS stock Android sequence (android:7,6): send
+         * REMOVE_COMPENSATION (0x0e, cmd 7) before VERIFIED (0x0d, cmd 6), skipping
+         * REVERSE (0x0f, cmd 8) which times out / stalls original 67W charge pump entry. */
+        a->state = ChargeCompensation;
         break;
     }
+    case ChargeCompensation:
+        a->state = ChargeVerified; a->due_ms = now + 100;
+        break;
     case ChargeVerified:
-        a->state = a->adapter_verified ? ChargeReverse : ChargeCompensation; a->due_ms = now + 100;
+        a->state = ChargePdMark; a->due_ms = now + 100;
         break;
     case ChargeReverse:
         a->vdm_command = 8; a->state = ChargeVdmState; a->deadline_ms = now + VdmStateTimeoutMs; a->due_ms = now;
-        break;
-    case ChargeCompensation:
-        a->state = ChargePdMark; a->due_ms = now + 100;
         break;
     case ChargePdMark:
         if (!a->adapter_verified && a->mipps_attempts + 1 < MippsMaxAttempts) {
