@@ -2,7 +2,8 @@ name: macOS iPadOS 27 Build (liuqin)
 
 # Builds the official arm64e iPadOS 27.0.1 (24A446) MH_FILESET prelinked XNU
 # kernel (Apple Clang + LTO), UniXNU EFI package, liuqinPkg UEFI firmware
-# (with v4 vendor_ramdisk FAT scanner), payload, and boot.img on macos-26.
+# (with v4 vendor_ramdisk FAT scanner), NativeMetal V2 + AppleAuthStore +
+# LiuqinSensorsHID runtime, payload.img, and boot.img on macOS arm64.
 
 on:
   workflow_dispatch:
@@ -16,13 +17,13 @@ on:
           - full
           - kernel
       runner:
-        description: "GitHub-hosted macOS arm64 runner (macos-15 has capacity; macos-26 has Xcode 26.6 but was capacity-constrained)"
+        description: "GitHub-hosted macOS arm64 runner (macos-15 has capacity; macos-26 has Xcode 26.6)"
         required: false
-        default: "macos-15"
+        default: "macos-26"
         type: choice
         options:
-          - macos-15
           - macos-26
+          - macos-15
 
 permissions:
   contents: read
@@ -42,7 +43,7 @@ defaults:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       UNIXNU_DEVICE: ${{ github.workspace }}/device
@@ -51,7 +52,10 @@ jobs:
     steps:
       - name: Select newest Xcode 26 SDK & free disk space
         run: |
-          XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode-26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -1)
+          XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode-26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$XCODE_DIR" ]; then
+            XCODE_DIR=$(xcode-select -p)
+          fi
           echo "DEVELOPER_DIR=$XCODE_DIR" >> "$GITHUB_ENV"
           echo "Using DEVELOPER_DIR=$XCODE_DIR"
           DEVELOPER_DIR="$XCODE_DIR" xcodebuild -version
@@ -85,12 +89,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 8542980d02b4d2cc5c32ee3542de1760b2562aac
+          ref: 114d5fa7
           submodules: recursive
           path: UniXNU
           persist-credentials: false
 
-      - name: Apply device-side UniXNU patches (v4 initrd FAT scanner & nm fix)
+      - name: Apply device-side UniXNU & NativeMetal V2 patches
         working-directory: UniXNU
         run: |
           shopt -s nullglob
@@ -98,9 +102,9 @@ jobs:
             echo "Applying $(basename "$patch")"
             git apply "$patch"
           done
-          for patch in "${{ github.workspace }}/device/patches/adrenometal/"*.patch; do
-            echo "Applying AdrenoMetal $(basename "$patch")"
-            git -C drivers/AdrenoMetal apply "$patch"
+          for patch in "${{ github.workspace }}/device/patches/nativemetal/"*.patch; do
+            echo "Applying NativeMetal $(basename "$patch")"
+            git -C drivers/NativeMetal apply "$patch"
           done
 
       - name: Check out UniXNU/uefi-sheng
@@ -138,6 +142,8 @@ jobs:
 
       - name: Install host tools
         run: |
+          brew tap blacktop/tap || true
+          brew trust blacktop/tap || true
           brew install llvm lld mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw ninja
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
@@ -150,7 +156,7 @@ jobs:
             brew install cmake
           fi
 
-      - name: Restore cached Turnip/Metal/AppSync runtime
+      - name: Restore cached NativeMetal V2 / AppSync runtime
         id: runtime-cache
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         uses: actions/cache/restore@v4
@@ -159,7 +165,7 @@ jobs:
             UniXNU/build/liuqin-runtime-cache/gpuaddon.bin
             UniXNU/build/liuqin-runtime-cache/owner-trust.bundle
             UniXNU/build/liuqin-runtime-cache/appsync-signer
-          key: liuqin-runtime-m53-24A446-${{ hashFiles('device/patches/adrenometal/*.patch', 'device/patches/metal2vulkan*.patch', 'device/patches/unixnu/0004-*.patch') }}
+          key: liuqin-runtime-nm6-24A446-${{ hashFiles('device/patches/nativemetal/*.patch', 'device/patches/unixnu/*.patch') }}
 
       - name: Restore cached AppleAuthStore deps (MbedTLS, Unicorn, AOSKit, FP engines)
         id: aas-cache
@@ -171,7 +177,7 @@ jobs:
           restore-keys: |
             liuqin-aas-deps-v1-
 
-      - name: Install Rust 1.98.0 + rust-src (for AdrenoMetal bridge)
+      - name: Install Rust 1.98.0 + rust-src (for NativeMetal V2 bridge)
         if: ${{ (inputs.steps == 'full' || inputs.steps == '') && steps.runtime-cache.outputs.cache-hit != 'true' }}
         run: |
           if ! command -v rustup >/dev/null; then
@@ -202,7 +208,9 @@ jobs:
         id: data-cache
         uses: actions/cache/restore@v4
         with:
-          path: UniXNU/build/liuqin-data.dbr
+          path: |
+            UniXNU/build/liuqin-data.dbr
+            UniXNU/build/liuqin-data.dbr.json
           # Keyed by the seed's size: the 128 GB unit's userdata is 105.795 GiB, so the
           # Data container is built at 80 GiB (leaving room for OS/SystemOS/Cryptex +
           # 1 GiB log reserve) and must not reuse 200g/440g cache entries.
@@ -212,15 +220,14 @@ jobs:
         id: data
         working-directory: UniXNU
         run: |
-          if [ ! -f build/liuqin-data.dbr ]; then
+          if [ ! -f build/liuqin-data.dbr ] || [ ! -f build/liuqin-data.dbr.json ]; then
             os_image=$(./unixnu ipsw fetch OS -D ../device | tail -1)
+            test -f "$os_image" || { echo "os_image missing: '$os_image'"; exit 1; }
             python3 ../device/scripts/build-liuqin-data-seed.py \
               --unixnu . --os-image "$os_image" \
               --output build/liuqin-data.dbr --gib 80 --build 24A446 --skip-setup
           else
-            python3 ../device/scripts/build-liuqin-data-seed.py \
-              --unixnu . --output build/liuqin-data.dbr --gib 80 --build 24A446 \
-              --skip-setup --if-missing
+            echo "CACHE HIT: reusing 80 GiB Data seed"
           fi
 
       - name: Bind Data volume UUID to kernel defconfig
@@ -248,7 +255,9 @@ jobs:
         if: steps.data-cache.outputs.cache-hit != 'true' && steps.data.outcome == 'success'
         uses: actions/cache/save@v4
         with:
-          path: UniXNU/build/liuqin-data.dbr
+          path: |
+            UniXNU/build/liuqin-data.dbr
+            UniXNU/build/liuqin-data.dbr.json
           key: liuqin-data-seed-v2-80g-24A446
 
       - name: Build liuqin.dtb
@@ -262,8 +271,8 @@ jobs:
           # Pinned: UniXNU/Ath12kWifi is a moving ABI that this board's
           # drivers/LiuqinWifi/LiuqinWifiPlatform.cpp implements against by struct
           # layout. 61c3fac122cc (2026-11-27) is the commit the board's verified
-          # Build 73/91 images were built from; a42666a (2026-12-07) added
-          # nw_board.pci_mrrs, which turns this board's 10-field initializer into a
+          # images were built from; a42666a (2026-12-07) added nw_board.pci_mrrs,
+          # which turns this board's 10-field initializer into a
           # -Werror,-Wmissing-field-initializers error. Move this pin only together
           # with the matching initializer change in LiuqinWifiPlatform.cpp.
           git init --quiet ath12k-shared
@@ -315,7 +324,13 @@ jobs:
         id: package
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         working-directory: UniXNU
-        run: ./unixnu build package -D ../device
+        run: |
+          for vfr_mk in refer/edk2/BaseTools/Source/C/VfrCompile/GNUmakefile out/liuqin/*/*/tree/refer/edk2/BaseTools/Source/C/VfrCompile/GNUmakefile; do
+            if [ -f "$vfr_mk" ] && ! grep -q '^\.NOTPARALLEL:' "$vfr_mk"; then
+              printf '\n.NOTPARALLEL:\n' >> "$vfr_mk"
+            fi
+          done
+          ./unixnu build package -D ../device
 
       - name: Build liuqinPkg UEFI firmware (SILICIUM_UEFI.fd)
         id: firmware
@@ -323,23 +338,26 @@ jobs:
         working-directory: UniXNU
         run: ./unixnu build firmware -D ../device --uefi ../uefi-sheng
 
-      - name: Build Turnip/Metal/AppSync runtime & payload.img
+      - name: Build NativeMetal V2 / AppSync / AppleAuthStore runtime & payload.img
         id: payload
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         working-directory: UniXNU
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
+          # Note: ./unixnu build payload invokes board.toml's scripts/build-liuqin-runtime.py,
+          # which always runs scripts/stage-apple-auth-store.py LAST to stage AppleAuthStore,
+          # LiuqinAudioSession.dylib, LiuqinSensorsHID.dylib, and liuqin-sensors-fs.zsf1.
           EXTRA_ARGS=()
           CACHE_DIR="build/liuqin-runtime-cache"
           TREE_DIR="out/liuqin/ipados-27.0.1-24A446/liuqin_ipados27/tree"
+          if [ -d "$CACHE_DIR/appsync-signer" ]; then
+            mkdir -p "$TREE_DIR/.cache"
+            rm -rf "$TREE_DIR/.cache/appsync-signer"
+            cp -R "$CACHE_DIR/appsync-signer" "$TREE_DIR/.cache/appsync-signer"
+          fi
           if [ -f "$CACHE_DIR/gpuaddon.bin" ] && [ -f "$CACHE_DIR/owner-trust.bundle" ]; then
-            echo "CACHE HIT: reusing prebuilt Turnip/Metal gpuaddon.bin & owner-trust.bundle (skipping 35 min Rust/Mesa compile)"
-            if [ -d "$CACHE_DIR/appsync-signer" ]; then
-              mkdir -p "$TREE_DIR/.cache"
-              rm -rf "$TREE_DIR/.cache/appsync-signer"
-              cp -R "$CACHE_DIR/appsync-signer" "$TREE_DIR/.cache/appsync-signer"
-            fi
+            echo "CACHE HIT: reusing prebuilt NativeMetal V2 gpuaddon.bin & owner-trust.bundle"
             AUDIO_DIR="build/liuqin-audio-hal"
             rm -rf "$AUDIO_DIR"
             python3 ../device/scripts/build-sheng-audio-hal.py "$AUDIO_DIR" arm64e-apple-ios27.0
@@ -371,7 +389,7 @@ jobs:
             ls -lh "$CACHE_DIR"
           fi
 
-      - name: Save Turnip/Metal/AppSync runtime cache
+      - name: Save NativeMetal V2 / AppSync runtime cache
         if: ${{ (inputs.steps == 'full' || inputs.steps == '') && steps.runtime-cache.outputs.cache-hit != 'true' && steps.payload.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
@@ -379,7 +397,7 @@ jobs:
             UniXNU/build/liuqin-runtime-cache/gpuaddon.bin
             UniXNU/build/liuqin-runtime-cache/owner-trust.bundle
             UniXNU/build/liuqin-runtime-cache/appsync-signer
-          key: liuqin-runtime-m53-24A446-${{ hashFiles('device/patches/adrenometal/*.patch', 'device/patches/metal2vulkan*.patch', 'device/patches/unixnu/0004-*.patch') }}
+          key: liuqin-runtime-nm6-24A446-${{ hashFiles('device/patches/nativemetal/*.patch', 'device/patches/unixnu/*.patch') }}
 
       - name: Save AppleAuthStore deps cache
         if: ${{ (inputs.steps == 'full' || inputs.steps == '') && steps.aas-cache.outputs.cache-hit != 'true' && steps.payload.outcome == 'success' }}

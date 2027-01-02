@@ -17,7 +17,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 116a3f8..d686b3b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7269,6 +7269,227 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7269,6 +7269,228 @@ exec_extract_strings(struct image_params *imgp)
  		}
  	}
  
@@ -103,6 +103,7 @@ index 116a3f8..d686b3b 100644
 +			"AuthenticationServicesUI",
 +			"spaceattributiond",
 +			"SpringBoard",
++			"backupd",
 +		};
 +		static const char *const kIosStoreNames[] = {
 +			"AppStore",
@@ -249,7 +250,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 index 2491966..8dec8e2 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1788,6 +1788,153 @@ done:
+@@ -1788,6 +1788,154 @@ done:
  			}
  		}
  	}
@@ -319,6 +320,7 @@ index 2491966..8dec8e2 100644
 +			"com.apple.AuthenticationServicesUI",
 +			"com.apple.spaceattributiond",
 +			"com.apple.springboard",
++			"com.apple.backupd",
 +		};
 +		static const char *const kIosStoreCsids[] = {
 +			"com.apple.AppStore",

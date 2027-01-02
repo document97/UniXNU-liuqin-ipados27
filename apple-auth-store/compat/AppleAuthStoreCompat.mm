@@ -113,6 +113,7 @@ static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
 static bool g_is_nehelper = false;
 static bool g_is_springboard = false;
+static bool g_is_backupd = false;
 static bool g_fp_ipc_active = false;
 static bool g_disabled = false;
 static bool g_needs_kc_compat = false;
@@ -7621,7 +7622,7 @@ hook_MGCopyAnswer(CFStringRef key)
 	CFTypeRef ans = MGCopyAnswer(key);
 	ans = rw_normalize_preferences_mg_answer(key, ans);
 	if ((g_is_appstore || g_is_appstored || g_is_installd ||
-	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd) && key != NULL) {
+	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd || g_is_backupd) && key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
 		    strcmp(kbuf, "SerialNumber") == 0 &&
@@ -7648,7 +7649,7 @@ hook_MGCopyAnswerWithError(CFStringRef key, int *outError)
 	CFTypeRef ans = MGCopyAnswerWithError(key, outError);
 	ans = rw_normalize_preferences_mg_answer(key, ans);
 	if ((g_is_appstore || g_is_appstored || g_is_installd ||
-	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd) && key != NULL) {
+	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd || g_is_backupd) && key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
 		    strcmp(kbuf, "SerialNumber") == 0 &&
@@ -21610,9 +21611,14 @@ unixnu_apple_auth_store_init(void)
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
 	g_is_nehelper = (strcmp(g_proc, "nehelper") == 0);
 	g_is_springboard = (strcmp(g_proc, "SpringBoard") == 0);
+	g_is_backupd = (strcmp(g_proc, "backupd") == 0);
 	g_wants_vfx = false;
 	if (g_is_springboard) {
 		install_springboard_pen_hooks();
+		return;
+	}
+	if (g_is_backupd) {
+		install_store_compat_mg_hooks();
 		return;
 	}
 	if (g_is_spaceattributiond) {
