@@ -846,7 +846,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         '  if (g_ops && g_ops->cancel_hw_scan && g_hw && g_vif) g_ops->cancel_hw_scan(g_hw, g_vif);\n'
         '  if (g_scan_running) {\n'
         '    g_scan_running = 0; g_scan_started_ms = 0;\n'
-        '    if (g_ev.scan_done) g_ev.scan_done();\n'
+        '    if (nw_events.scan_done) nw_events.scan_done(0);\n'
         '  }\n'
         '  g_scan_backoff_until = lx_now_ms() + 1500;\n'
         '}\n'
@@ -870,11 +870,11 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         '    scan_now = lx_now_ms();\n'
         '  }\n'
         '  if (g_scan_backoff_until && scan_now < g_scan_backoff_until) {\n'
-        '    if (!g_scan_running && g_ev.scan_done) g_ev.scan_done();\n'
+        '    if (!g_scan_running && nw_events.scan_done) nw_events.scan_done(0);\n'
         '    return;\n'
         '  }\n'
         '  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) {\n'
-        '    if (!g_scan_running && g_ev.scan_done) g_ev.scan_done();\n'
+        '    if (!g_scan_running && nw_events.scan_done) nw_events.scan_done(0);\n'
         '    return;\n'
         '  }',
         'b103_do_scan_guard',
@@ -885,11 +885,11 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         'b103_scan_start_ts',
     )
     sta_rep(
-        '  if (r) { lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r; g_scan_running = 0; if (g_ev.scan_done) g_ev.scan_done(); }',
+        '  if (r) { lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r; g_scan_running = 0; if (nw_events.scan_done) nw_events.scan_done(0); }',
         '  if (r) {\n'
         '    lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r;\n'
         '    if (r == -110 || r == -16) g_scan_backoff_until = lx_now_ms() + 1500;\n'
-        '    if (g_scan_running) { g_scan_running = 0; g_scan_started_ms = 0; if (g_ev.scan_done) g_ev.scan_done(); }\n'
+        '    if (g_scan_running) { g_scan_running = 0; g_scan_started_ms = 0; if (nw_events.scan_done) nw_events.scan_done(0); }\n'
         '  }',
         'b103_scan_fail_nodup',
     )
