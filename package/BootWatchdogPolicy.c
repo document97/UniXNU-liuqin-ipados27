@@ -44,7 +44,9 @@ static const char lite_jobs[]=
  // - com.apple.gamed (b19: consecutiveCrashCount=13 in NSManagedObjectModel _initWithContentsOfURL:options:).
  // - com.apple.MTLAssetUpgraderD (b101: 25x SIGABRT in +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]
  //   because NativeAdrenoMetalV2 does not support MTLBinaryArchive and has no Apple GPU targetDeviceArchitecture).
- "com.apple.gamed,com.apple.MTLAssetUpgraderD";
+ // - com.apple.softwareupdateservicesd (b102: Apple OTA cannot apply on UniXNU without Apple iBoot/SEP/APTicket;
+ //   disabling stops background SoftwareUpdateServices.downloading transactions from wasting /private/var and CPU).
+ "com.apple.gamed,com.apple.MTLAssetUpgraderD,com.apple.softwareupdateservicesd";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:

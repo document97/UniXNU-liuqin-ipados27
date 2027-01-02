@@ -75,8 +75,10 @@ CFStringRef MGGetStringAnswer(CFStringRef key);
 #define RW_STOREFRONT_PERSIST_PATH "/private/var/db/unixnu-auth/storefront.txt"
 #define RW_NAC_SERIAL_PERSIST_PATH "/private/var/db/unixnu-auth/nac_serial.txt"
 #define RW_FALLBACK_SERIAL_NUMBER "C02ZM0A0MD6N"
+#define RW_FALLBACK_UNIQUE_DEVICE_ID "00008142-001A2B3C4D5E6F70"
 
 static NSString *rw_get_aligned_serial_number(void);
+static NSString *rw_get_aligned_udid(void);
 static void rw_note_aligned_serial_number(NSString *srl);
 
 static const char *const kAbsintheRequestsJSON =
@@ -7626,12 +7628,19 @@ hook_MGCopyAnswer(CFStringRef key)
 	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd || g_is_backupd) && key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
-		    strcmp(kbuf, "SerialNumber") == 0 &&
 		    (ans == NULL || (CFGetTypeID(ans) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)ans) == 0))) {
-			if (ans != NULL) CFRelease(ans);
-			NSString *srl = rw_get_aligned_serial_number();
-			return CFStringCreateWithCString(kCFAllocatorDefault,
-			    srl.UTF8String ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+			if (strcmp(kbuf, "SerialNumber") == 0) {
+				if (ans != NULL) CFRelease(ans);
+				NSString *srl = rw_get_aligned_serial_number();
+				return CFStringCreateWithCString(kCFAllocatorDefault,
+				    srl.UTF8String ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+			}
+			if (strcmp(kbuf, "UniqueDeviceID") == 0) {
+				if (ans != NULL) CFRelease(ans);
+				NSString *udid = rw_get_aligned_udid();
+				return CFStringCreateWithCString(kCFAllocatorDefault,
+				    udid.UTF8String ? udid.UTF8String : RW_FALLBACK_UNIQUE_DEVICE_ID, kCFStringEncodingUTF8);
+			}
 		}
 	}
 	if (ans == NULL && key != NULL) {
@@ -7653,13 +7662,21 @@ hook_MGCopyAnswerWithError(CFStringRef key, int *outError)
 	     g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_akd || g_is_backupd) && key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
-		    strcmp(kbuf, "SerialNumber") == 0 &&
 		    (ans == NULL || (CFGetTypeID(ans) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)ans) == 0))) {
-			if (ans != NULL) CFRelease(ans);
-			if (outError != NULL) *outError = 0;
-			NSString *srl = rw_get_aligned_serial_number();
-			return CFStringCreateWithCString(kCFAllocatorDefault,
-			    srl.UTF8String ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+			if (strcmp(kbuf, "SerialNumber") == 0) {
+				if (ans != NULL) CFRelease(ans);
+				if (outError != NULL) *outError = 0;
+				NSString *srl = rw_get_aligned_serial_number();
+				return CFStringCreateWithCString(kCFAllocatorDefault,
+				    srl.UTF8String ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+			}
+			if (strcmp(kbuf, "UniqueDeviceID") == 0) {
+				if (ans != NULL) CFRelease(ans);
+				if (outError != NULL) *outError = 0;
+				NSString *udid = rw_get_aligned_udid();
+				return CFStringCreateWithCString(kCFAllocatorDefault,
+				    udid.UTF8String ? udid.UTF8String : RW_FALLBACK_UNIQUE_DEVICE_ID, kCFStringEncodingUTF8);
+			}
 		}
 	}
 	return ans;
@@ -7670,19 +7687,26 @@ hook_MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options)
 {
 	CFDictionaryRef ans = MGCopyMultipleAnswers(keys, options);
 	bool wantsSerial = false;
+	bool wantsUdid = false;
 	if (keys != NULL && CFGetTypeID(keys) == CFArrayGetTypeID()) {
 		NSArray *reqKeys = (__bridge NSArray *)keys;
 		for (id k in reqKeys) {
-			if ([k isKindOfClass:[NSString class]] && [(NSString *)k isEqualToString:@"SerialNumber"]) {
-				wantsSerial = true;
-				break;
-			}
+			if (![k isKindOfClass:[NSString class]]) continue;
+			if ([(NSString *)k isEqualToString:@"SerialNumber"]) wantsSerial = true;
+			else if ([(NSString *)k isEqualToString:@"UniqueDeviceID"]) wantsUdid = true;
 		}
 	}
 	if (ans == NULL) {
-		if (!wantsSerial) return NULL;
-		NSString *srl = rw_get_aligned_serial_number();
-		NSDictionary *fb = @{ @"SerialNumber": (srl.length > 0 ? srl : @RW_FALLBACK_SERIAL_NUMBER) };
+		if (!wantsSerial && !wantsUdid) return NULL;
+		NSMutableDictionary *fb = [NSMutableDictionary dictionary];
+		if (wantsSerial) {
+			NSString *srl = rw_get_aligned_serial_number();
+			fb[@"SerialNumber"] = (srl.length > 0 ? srl : @RW_FALLBACK_SERIAL_NUMBER);
+		}
+		if (wantsUdid) {
+			NSString *udid = rw_get_aligned_udid();
+			fb[@"UniqueDeviceID"] = (udid.length > 0 ? udid : @RW_FALLBACK_UNIQUE_DEVICE_ID);
+		}
 		return (__bridge_retained CFDictionaryRef)fb;
 	}
 	if (CFGetTypeID(ans) != CFDictionaryGetTypeID()) {
@@ -7690,15 +7714,22 @@ hook_MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options)
 	}
 	NSDictionary *orig = (__bridge NSDictionary *)ans;
 	bool needSerialFix = false;
+	bool needUdidFix = false;
 	if (wantsSerial) {
 		id sObj = orig[@"SerialNumber"];
 		if (![sObj isKindOfClass:[NSString class]] || [(NSString *)sObj length] == 0) {
 			needSerialFix = true;
 		}
 	}
+	if (wantsUdid) {
+		id uObj = orig[@"UniqueDeviceID"];
+		if (![uObj isKindOfClass:[NSString class]] || [(NSString *)uObj length] == 0) {
+			needUdidFix = true;
+		}
+	}
 	id du = g_is_preferences ? orig[@"DiskUsage"] : nil;
 	id tdc = g_is_preferences ? orig[@"TotalDiskCapacity"] : nil;
-	if (!needSerialFix && du == nil && tdc == nil) {
+	if (!needSerialFix && !needUdidFix && du == nil && tdc == nil) {
 		return ans;
 	}
 	NSMutableDictionary *mut = [orig mutableCopy];
@@ -7706,6 +7737,11 @@ hook_MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options)
 	if (needSerialFix) {
 		NSString *srl = rw_get_aligned_serial_number();
 		mut[@"SerialNumber"] = (srl.length > 0 ? srl : @RW_FALLBACK_SERIAL_NUMBER);
+		changed = true;
+	}
+	if (needUdidFix) {
+		NSString *udid = rw_get_aligned_udid();
+		mut[@"UniqueDeviceID"] = (udid.length > 0 ? udid : @RW_FALLBACK_UNIQUE_DEVICE_ID);
 		changed = true;
 	}
 	if ([du isKindOfClass:[NSDictionary class]]) {
@@ -7794,12 +7830,19 @@ hook_MGGetStringAnswer(CFStringRef key)
 	if (key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
-		    strcmp(kbuf, "SerialNumber") == 0 &&
 		    (ans == NULL || CFGetTypeID(ans) != CFStringGetTypeID() || CFStringGetLength(ans) == 0)) {
-			if (ans != NULL) CFRelease(ans);
-			NSString *srl = rw_get_aligned_serial_number();
-			return CFStringCreateWithCString(kCFAllocatorDefault,
-			    (srl && srl.UTF8String) ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+			if (strcmp(kbuf, "SerialNumber") == 0) {
+				if (ans != NULL) CFRelease(ans);
+				NSString *srl = rw_get_aligned_serial_number();
+				return CFStringCreateWithCString(kCFAllocatorDefault,
+				    (srl && srl.UTF8String) ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+			}
+			if (strcmp(kbuf, "UniqueDeviceID") == 0) {
+				if (ans != NULL) CFRelease(ans);
+				NSString *udid = rw_get_aligned_udid();
+				return CFStringCreateWithCString(kCFAllocatorDefault,
+				    (udid && udid.UTF8String) ? udid.UTF8String : RW_FALLBACK_UNIQUE_DEVICE_ID, kCFStringEncodingUTF8);
+			}
 		}
 	}
 	return ans;
@@ -10184,6 +10227,19 @@ rw_get_aligned_serial_number(void)
 		}
 	}
 	return @RW_FALLBACK_SERIAL_NUMBER;
+}
+
+static NSString *
+rw_get_aligned_udid(void)
+{
+	NSString *srl = rw_get_aligned_serial_number();
+	const char *s = (srl != nil && srl.UTF8String != NULL && srl.length > 0) ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER;
+	uint64_t h = 14695981039346656037ULL;
+	for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+		h ^= (uint64_t)(*p);
+		h *= 1099511628211ULL;
+	}
+	return [NSString stringWithFormat:@"00008142-%016llX", (unsigned long long)h];
 }
 static pthread_mutex_t g_gsa_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_gsa_diag_lines = 0;
