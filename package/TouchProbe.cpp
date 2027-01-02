@@ -1248,7 +1248,8 @@ static void touchThread(void *, wait_result_t) {
                         lastPenY = scaledY;
                         if (inRange != 0) lastPenActiveTicks = mach_absolute_time();
                         if (inRange || prevPenRange) {
-                            publishPen(inRange, touch, scaledX, scaledY, pressure, safeTiltX, safeTiltY, btns, bat);
+                            /* Do not trust NT36532 pen[12] as battery %; real SOC comes from ADSP XM_PROP_PEN_SOC. */
+                            publishPen(inRange, touch, scaledX, scaledY, pressure, safeTiltX, safeTiltY, btns, 0x7Fu);
                             prevPenRange = (inRange != 0);
                         }
                     }

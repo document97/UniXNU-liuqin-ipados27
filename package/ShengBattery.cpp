@@ -43,6 +43,7 @@ extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" void liuqin_pen_dock_update(uint32_t docked, uint32_t soc, int32_t tx_iout, int32_t tx_vout, int32_t hall3, int32_t hall4, uint32_t valid_mask) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 // Non-zero while external power is connected (or during the post-ADSP-wake grace window) so IOPMrootDomain::checkSystemSleepAllowed
@@ -477,6 +478,23 @@ class ShengBattery : public IOPMPowerSource {
             if (lastWallFccMa > peakFccMa) { peakFccMa = lastWallFccMa; peakUpdated = true; }
             lastWallThermalLevel = thermalLvl;
             if (lastWallThermalLevel > peakThermalLevel) { peakThermalLevel = lastWallThermalLevel; peakUpdated = true; }
+        }
+        if (liuqin_pen_dock_update) {
+            const bool h3v = ((bm.valid >> BmPenHall3) & 1u) != 0u;
+            const bool h4v = ((bm.valid >> BmPenHall4) & 1u) != 0u;
+            const bool socv = ((bm.valid >> BmPenSoc) & 1u) != 0u;
+            const bool iov = ((bm.valid >> BmPenTxIout) & 1u) != 0u;
+            const bool vov = ((bm.valid >> BmPenTxVout) & 1u) != 0u;
+            const int32_t h3 = h3v ? bm.value[BmPenHall3] : 1;
+            const int32_t h4 = h4v ? bm.value[BmPenHall4] : 1;
+            const uint32_t docked = (h3v && h4v && !(!!h3 && !!h4)) ? 1u : 0u;
+            const int32_t rawSoc = socv ? bm.value[BmPenSoc] : -1;
+            const uint32_t penSoc = (rawSoc >= 0 && rawSoc <= 100) ? (uint32_t)rawSoc : 0x7fu;
+            const int32_t txIout = iov ? bm.value[BmPenTxIout] : 0;
+            const int32_t txVout = vov ? bm.value[BmPenTxVout] : 0;
+            const uint32_t vmask = (h3v ? 1u : 0u) | (h4v ? 2u : 0u) | (socv ? 4u : 0u) |
+                                   (iov ? 8u : 0u) | (vov ? 16u : 0u);
+            liuqin_pen_dock_update(docked, penSoc, txIout, txVout, h3, h4, vmask);
         }
         const uint32_t thermalSig = (uint32_t)(thermalLvl > 100 ? (thermalLvl / 100000) : thermalLvl) & 0xffu;
         const uint64_t sig = ((uint64_t)(online & 1) << 0) |

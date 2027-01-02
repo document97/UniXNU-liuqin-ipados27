@@ -72,7 +72,7 @@ diff -ruN a/security/mac_base.c b/security/mac_base.c
 diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 --- a/bsd/kern/kern_mib.c	2026-12-16 19:01:31
 +++ b/bsd/kern/kern_mib.c	2026-12-22 23:20:00
-@@ -1402,5 +1402,196 @@
+@@ -1402,5 +1402,251 @@
  		sysctl_register_oid_early(&sysctl__hw_chiprole);
  	}
  #endif /* not XNU_TARGET_OS_XR */
@@ -269,3 +269,58 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOLOCK,
 +    0, 0, sysctl_liuqin_slpi_pen_diag, "S,liuqin_slpi_pen_diag",
 +    "Liuqin stylus userspace HID bridge diagnostics");
++
++/* Liuqin Xiaomi Smart Pen magnetic dock & real ADSP battery telemetry. */
++struct liuqin_pen_dock_wire {
++	uint32_t seq;
++	uint32_t docked;
++	uint32_t soc;
++	uint32_t valid_mask;
++	int32_t  tx_iout;
++	int32_t  tx_vout;
++	int32_t  hall3;
++	int32_t  hall4;
++};
++
++static struct liuqin_pen_dock_wire liuqin_pen_dock_shm = { 0u, 0u, 0x7fu, 0u, 0, 0, 1, 1 };
++
++void
++liuqin_pen_dock_update(uint32_t docked, uint32_t soc, int32_t tx_iout,
++    int32_t tx_vout, int32_t hall3, int32_t hall4, uint32_t valid_mask)
++{
++	uint32_t next = liuqin_pen_dock_shm.seq + 1u;
++	if (next == 0u) {
++		next = 1u;
++	}
++	liuqin_pen_dock_shm.docked = docked;
++	liuqin_pen_dock_shm.soc = soc;
++	liuqin_pen_dock_shm.valid_mask = valid_mask;
++	liuqin_pen_dock_shm.tx_iout = tx_iout;
++	liuqin_pen_dock_shm.tx_vout = tx_vout;
++	liuqin_pen_dock_shm.hall3 = hall3;
++	liuqin_pen_dock_shm.hall4 = hall4;
++	__sync_synchronize();
++	liuqin_pen_dock_shm.seq = next;
++}
++
++static int
++sysctl_liuqin_slpi_pen_dock SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	struct liuqin_pen_dock_wire out;
++	uint32_t s1, s2;
++	int tries = 0;
++	do {
++		s1 = liuqin_pen_dock_shm.seq;
++		__sync_synchronize();
++		out = liuqin_pen_dock_shm;
++		__sync_synchronize();
++		s2 = liuqin_pen_dock_shm.seq;
++	} while (s1 != s2 && ++tries < 4);
++	return SYSCTL_OUT(req, &out, sizeof(out));
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_pen_dock,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOLOCK,
++    0, 0, sysctl_liuqin_slpi_pen_dock, "S,liuqin_slpi_pen_dock",
++    "Liuqin Xiaomi Smart Pen ADSP magnetic dock and battery telemetry");

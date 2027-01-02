@@ -30,6 +30,8 @@ void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 int nw_wifi_firmware_error(void);
 unsigned nw_wifi_next_wait_ms(unsigned maximum) __attribute__((weak_import));
 int nw_wifi_apply_ps(int enable) __attribute__((weak_import));
+void nw_wifi_on_wake(void) __attribute__((weak_import));
+void sheng_wifi_on_wake(void) __attribute__((weak_import));
 void nw_wifi_set_ipv4(const uint8_t ip4[4]) __attribute__((weak_import));
 int sheng_wifi_get_ipv4(uint8_t out_ip[4]) __attribute__((weak_import));
 int sheng_display_is_blanked(void) __attribute__((weak_import));
@@ -783,11 +785,16 @@ void worker(void *,wait_result_t) {
     const bool blanked = (&sheng_display_is_blanked != nullptr) && sheng_display_is_blanked() != 0;
     if (net && aspmSel >= 2u && !aspmActive) applyAspmL1(true);
     if (!blanked) {
+     const bool wokeFromBlank = (blankSince != 0);
      blankSince = 0;
      if (aspmSel == 1u && aspmActive) applyAspmL1(false);
      if (net && &nw_wifi_apply_ps != nullptr) {
       int r = nw_wifi_apply_ps(0);
       native_wifi_stats[13] = (r == 0) ? 0 : r;
+     }
+     if (wokeFromBlank && net) {
+      if (&nw_wifi_on_wake != nullptr) nw_wifi_on_wake();
+      if (&sheng_wifi_on_wake != nullptr) sheng_wifi_on_wake();
      }
     } else {
      if (!blankSince) blankSince = now();

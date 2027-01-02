@@ -67,6 +67,7 @@ CFDictionaryRef MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options);
 Boolean MGGetBoolAnswer(CFStringRef key);
 SInt32 MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal);
 SInt64 MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal);
+CFStringRef MGGetStringAnswer(CFStringRef key);
 }
 
 #define SAPD_SIGN_URL "http://127.0.0.1:8099/sign"
@@ -7668,17 +7669,45 @@ static CFDictionaryRef
 hook_MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options)
 {
 	CFDictionaryRef ans = MGCopyMultipleAnswers(keys, options);
-	if (ans == NULL || !g_is_preferences || CFGetTypeID(ans) != CFDictionaryGetTypeID()) {
+	bool wantsSerial = false;
+	if (keys != NULL && CFGetTypeID(keys) == CFArrayGetTypeID()) {
+		NSArray *reqKeys = (__bridge NSArray *)keys;
+		for (id k in reqKeys) {
+			if ([k isKindOfClass:[NSString class]] && [(NSString *)k isEqualToString:@"SerialNumber"]) {
+				wantsSerial = true;
+				break;
+			}
+		}
+	}
+	if (ans == NULL) {
+		if (!wantsSerial) return NULL;
+		NSString *srl = rw_get_aligned_serial_number();
+		NSDictionary *fb = @{ @"SerialNumber": (srl.length > 0 ? srl : @RW_FALLBACK_SERIAL_NUMBER) };
+		return (__bridge_retained CFDictionaryRef)fb;
+	}
+	if (CFGetTypeID(ans) != CFDictionaryGetTypeID()) {
 		return ans;
 	}
 	NSDictionary *orig = (__bridge NSDictionary *)ans;
-	id du = orig[@"DiskUsage"];
-	id tdc = orig[@"TotalDiskCapacity"];
-	if (du == nil && tdc == nil) {
+	bool needSerialFix = false;
+	if (wantsSerial) {
+		id sObj = orig[@"SerialNumber"];
+		if (![sObj isKindOfClass:[NSString class]] || [(NSString *)sObj length] == 0) {
+			needSerialFix = true;
+		}
+	}
+	id du = g_is_preferences ? orig[@"DiskUsage"] : nil;
+	id tdc = g_is_preferences ? orig[@"TotalDiskCapacity"] : nil;
+	if (!needSerialFix && du == nil && tdc == nil) {
 		return ans;
 	}
 	NSMutableDictionary *mut = [orig mutableCopy];
 	bool changed = false;
+	if (needSerialFix) {
+		NSString *srl = rw_get_aligned_serial_number();
+		mut[@"SerialNumber"] = (srl.length > 0 ? srl : @RW_FALLBACK_SERIAL_NUMBER);
+		changed = true;
+	}
 	if ([du isKindOfClass:[NSDictionary class]]) {
 		CFRetain((__bridge CFTypeRef)du);
 		CFTypeRef fixedDu = rw_normalize_preferences_mg_answer(CFSTR("DiskUsage"), (__bridge CFTypeRef)du);
@@ -7758,6 +7787,24 @@ hook_MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal)
 	return v;
 }
 
+static CFStringRef
+hook_MGGetStringAnswer(CFStringRef key)
+{
+	CFStringRef ans = MGGetStringAnswer(key);
+	if (key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "SerialNumber") == 0 &&
+		    (ans == NULL || CFGetTypeID(ans) != CFStringGetTypeID() || CFStringGetLength(ans) == 0)) {
+			if (ans != NULL) CFRelease(ans);
+			NSString *srl = rw_get_aligned_serial_number();
+			return CFStringCreateWithCString(kCFAllocatorDefault,
+			    (srl && srl.UTF8String) ? srl.UTF8String : RW_FALLBACK_SERIAL_NUMBER, kCFStringEncodingUTF8);
+		}
+	}
+	return ans;
+}
+
 #if TARGET_OS_IPHONE
 extern "C" void AudioServicesPlaySystemSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void));
 extern "C" void AudioServicesPlayAlertSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void));
@@ -7822,6 +7869,7 @@ DYLD_INTERPOSE(hook_MGCopyMultipleAnswers, MGCopyMultipleAnswers);
 DYLD_INTERPOSE(hook_MGGetBoolAnswer, MGGetBoolAnswer);
 DYLD_INTERPOSE(hook_MGGetSInt32Answer, MGGetSInt32Answer);
 DYLD_INTERPOSE(hook_MGGetSInt64Answer, MGGetSInt64Answer);
+DYLD_INTERPOSE(hook_MGGetStringAnswer, MGGetStringAnswer);
 DYLD_INTERPOSE(hook_AudioServicesPlaySystemSoundWithCompletion, AudioServicesPlaySystemSoundWithCompletion);
 DYLD_INTERPOSE(hook_AudioServicesPlayAlertSoundWithCompletion, AudioServicesPlayAlertSoundWithCompletion);
 #endif
@@ -20861,10 +20909,32 @@ rw_pen_read_shared_state(int *out_bat, bool *out_conn, bool *out_ble, uint32_t *
 	int bat = (int)(packed & 0xFFULL);
 	if (bat > 100) bat = RW_PEN_BAT_UNKNOWN;
 	bool ble = ((packed & (1ULL << 9)) != 0ULL);
-	bool conn = ((packed & (1ULL << 8)) != 0ULL) || ble;
+	bool docked = ((packed & (1ULL << 10)) != 0ULL);
+	bool conn = ((packed & (1ULL << 8)) != 0ULL) || ble || docked;
 	uint32_t ts = (uint32_t)((packed >> 16) & 0xFFFFFFFFULL);
+	/* Direct live fallback from ADSP magnetic dock/SOC sysctl (sandbox-exempt kern.liuqin_slpi_*). */
+	struct {
+		uint32_t seq;
+		uint32_t docked;
+		uint32_t soc;
+		uint32_t valid_mask;
+		int32_t  tx_iout;
+		int32_t  tx_vout;
+		int32_t  hall3;
+		int32_t  hall4;
+	} dock = {};
+	size_t dlen = sizeof(dock);
+	if (sysctlbyname("kern.liuqin_slpi_pen_dock", &dock, &dlen, NULL, 0) == 0 && dlen == sizeof(dock)) {
+		if (dock.soc <= 100u) {
+			bat = (int)dock.soc;
+		}
+		if (dock.docked != 0u) {
+			docked = true;
+			conn = true;
+		}
+	}
 	uint32_t now_sec = (uint32_t)time(NULL);
-	if (!ble && conn && ts > 0u && now_sec > ts && (now_sec - ts) > 600u) {
+	if (!ble && !docked && conn && ts > 0u && now_sec > ts && (now_sec - ts) > 600u) {
 		conn = false;
 	}
 	if (out_bat) *out_bat = bat;
@@ -20877,9 +20947,14 @@ static void
 rw_pen_write_shared_state(int bat, bool conn, bool ble, bool do_post)
 {
 	rw_pen_ensure_notify_tok();
+	uint64_t existing = 0ULL;
+	if (g_rw_pen_notify_tok >= 0) {
+		(void)notify_get_state(g_rw_pen_notify_tok, &existing);
+	}
+	uint64_t docked_bit = existing & (1ULL << 10);
 	uint64_t b = (bat >= 0 && bat <= 100) ? (uint64_t)bat : 0xFFULL;
 	uint64_t ts = (uint64_t)((uint32_t)time(NULL));
-	uint64_t packed = b | (conn ? (1ULL << 8) : 0ULL) | (ble ? (1ULL << 9) : 0ULL) | (ts << 16);
+	uint64_t packed = b | (conn ? (1ULL << 8) : 0ULL) | (ble ? (1ULL << 9) : 0ULL) | docked_bit | (ts << 16);
 	if (g_rw_pen_notify_tok >= 0) {
 		(void)notify_set_state(g_rw_pen_notify_tok, packed);
 	}
@@ -21297,7 +21372,6 @@ rw_pen_ble_did_connect(id selfObj, SEL _cmd, id central, id peripheral)
 	g_rw_pen_connected = true;
 	g_rw_pen_ble_connected = true;
 	rw_pen_write_shared_state(g_rw_pen_bat, true, true, true);
-	rw_pen_show_hud_pill(g_rw_pen_bat, true);
 	((void (*)(id, SEL, id))objc_msgSend)(peripheral, sel_registerName("setDelegate:"), selfObj);
 	((void (*)(id, SEL, id))objc_msgSend)(peripheral, sel_registerName("discoverServices:"), nil);
 }
@@ -21397,7 +21471,6 @@ rw_pen_ble_did_update_val(id selfObj, SEL _cmd, id peripheral, id ch, NSError *e
 		g_rw_pen_ble_connected = true;
 		rw_pen_write_shared_state(pct, true, true, true);
 		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: battery 2A19=%d%%", pct);
-		rw_pen_show_hud_pill(pct, true);
 	}
 }
 
@@ -21462,8 +21535,12 @@ install_springboard_pen_hooks(void)
 	rw_pen_install_battery_center_hooks();
 	static int sb_notify_tok = -1;
 	dispatch_queue_t q = dispatch_queue_create("org.unixnu.liuqin.pen.sb", DISPATCH_QUEUE_SERIAL);
+	static bool s_last_docked = false;
 	(void)notify_register_dispatch(RW_PEN_NOTIFY_NAME, &sb_notify_tok, q, ^(int tok) {
-		(void)tok;
+		uint64_t raw_packed = 0ULL;
+		(void)notify_get_state(tok, &raw_packed);
+		const bool docked = ((raw_packed & (1ULL << 10)) != 0ULL);
+		const bool hud_trig = ((raw_packed & (1ULL << 11)) != 0ULL);
 		int bat = RW_PEN_BAT_UNKNOWN;
 		bool conn = false;
 		bool ble = false;
@@ -21473,9 +21550,11 @@ install_springboard_pen_hooks(void)
 		if (conn && !g_rw_pen_ble_connected) {
 			rw_pen_ble_trigger_scan(10.0);
 		}
-		if (conn) {
+		/* Show SpringBoard HUD ONLY on magnetic dock attach (never on normal writing). */
+		if ((docked && !s_last_docked) || (docked && hud_trig)) {
 			rw_pen_show_hud_pill(g_rw_pen_bat, g_rw_pen_ble_connected || ble);
 		}
+		s_last_docked = docked;
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), q, ^{
 		rw_pen_install_battery_center_hooks();
@@ -21548,8 +21627,45 @@ rw_pen_install_preferences_bt_hooks(void)
 			return NO;
 		}));
 	}
+	Class psCellCls = objc_getClass("PSTableCell");
+	if (psCellCls) {
+		SEL sRefresh = sel_registerName("refreshCellContentsWithSpecifier:");
+		Method mRefresh = class_getInstanceMethod(psCellCls, sRefresh);
+		if (mRefresh) {
+			static void (*origRefresh)(id, SEL, id) = NULL;
+			origRefresh = (void (*)(id, SEL, id))method_getImplementation(mRefresh);
+			method_setImplementation(mRefresh, imp_implementationWithBlock(^void(id selfObj, id spec) {
+				if (origRefresh) origRefresh(selfObj, sRefresh, spec);
+				if (!g_is_preferences || !selfObj) return;
+				SEL sTextLbl = sel_registerName("textLabel");
+				SEL sDetailLbl = sel_registerName("detailTextLabel");
+				SEL sText = sel_registerName("text");
+				SEL sSetText = sel_registerName("setText:");
+				if (![selfObj respondsToSelector:sTextLbl] || ![selfObj respondsToSelector:sDetailLbl]) return;
+				id tl = ((id (*)(id, SEL))objc_msgSend)(selfObj, sTextLbl);
+				id dl = ((id (*)(id, SEL))objc_msgSend)(selfObj, sDetailLbl);
+				if (!tl || !dl || ![tl respondsToSelector:sText] || ![dl respondsToSelector:sText] || ![dl respondsToSelector:sSetText]) return;
+				NSString *title = ((id (*)(id, SEL))objc_msgSend)(tl, sText);
+				if (!rw_pen_name_matches(title)) return;
+				int bat = RW_PEN_BAT_UNKNOWN;
+				bool conn = false;
+				rw_pen_read_shared_state(&bat, &conn, NULL, NULL);
+				if (bat < 0 || bat > 100) return;
+				NSString *detail = ((id (*)(id, SEL))objc_msgSend)(dl, sText);
+				if ([detail isKindOfClass:[NSString class]] && detail.length > 0) {
+					if (![detail containsString:@"%"]) {
+						NSString *updated = [NSString stringWithFormat:@"%@ \u00b7 %d%%", detail, bat];
+						((void (*)(id, SEL, id))objc_msgSend)(dl, sSetText, updated);
+					}
+				} else if (conn) {
+					NSString *updated = [NSString stringWithFormat:@"%d%%", bat];
+					((void (*)(id, SEL, id))objc_msgSend)(dl, sSetText, updated);
+				}
+			}));
+		}
+	}
 	__atomic_store_n(&g_rw_pen_pref_bt_hooked, 1, __ATOMIC_RELEASE);
-	os_log_error(OS_LOG_DEFAULT, "liuqin-pen: installed Preferences BluetoothDevice hooks");
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen: installed Preferences BluetoothDevice & PSTableCell battery hooks");
 }
 
 static void

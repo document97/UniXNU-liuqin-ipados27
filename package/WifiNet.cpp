@@ -59,6 +59,7 @@ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends
 extern "C" int sheng_display_is_blanked(void) __attribute__((weak_import));
 extern "C" int nw_wifi_connect_ex(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen, int auth_mode);
 extern "C" int nw_wifi_set_key(int pairwise, int idx, int cipher, const uint8_t *key, size_t len);
+extern "C" void nw_wifi_clear_bss_cache(void) __attribute__((weak_import));
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -161,6 +162,7 @@ int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
 unsigned gScanCursor, gScanning;
+uint64_t gScanStartedMs;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -708,12 +710,18 @@ int apple80211(bool set, apple80211req &rq) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+      // Guard against a hung gScanning flag across standby/environment changes.
+      if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0 && gScanStartedMs != 0u &&
+          now >= gScanStartedMs && (now - gScanStartedMs) > 12000u) {
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        gScanStartedMs = 0u;
+      }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      gScanning = 1; gScanStartedMs = now; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
-      if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
+      if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanStartedMs = 0u; return ENETDOWN; }
       if (!merged) {
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         gLastPsScanMs = now;
@@ -787,7 +795,13 @@ int apple80211(bool set, apple80211req &rq) {
       memset(&k, 0, sizeof k);
       if (!r) sheng_wifi_wake();
       return r ? EINVAL : 0; }
-    case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: return 0;
+    case kScanCacheClear: {
+      memset(&gAir, 0, sizeof gAir);
+      gLastPsScanMs = 0u;
+      if (&nw_wifi_clear_bss_cache != nullptr) nw_wifi_clear_bss_cache();
+      return 0;
+    }
+    case kLocale: case kCountryCode: case kAuthType: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     case kFilterMonitorEvents: return 0;   // accepted so WiFiDeviceScheduleWithQueue creates dynamicStoreRef (fixes 60s PrimaryTimeout drop)
     default: return EOPNOTSUPP;
@@ -1332,4 +1346,15 @@ extern "C" int sheng_wifi_get_ipv4(uint8_t out_ip[4]) {
   }
   ifnet_free_address_list(addrs);
   return found;
+}
+
+extern "C" void sheng_wifi_on_wake(void) {
+  const uint64_t now = continuous_ms();
+  memset(&gAir, 0, sizeof gAir);
+  gLastPsScanMs = 0u;
+  if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0 && gScanStartedMs != 0u &&
+      now >= gScanStartedMs && (now - gScanStartedMs) > 8000u) {
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    gScanStartedMs = 0u;
+  }
 }

@@ -16,7 +16,7 @@ targets:         [ arm64-ios, arm64e-ios ]
 install-name:    '/usr/lib/libMobileGestalt.dylib'
 exports:
   - targets:         [ arm64-ios, arm64e-ios ]
-    symbols:         [ _MGCopyAnswer, _MGCopyAnswerWithError, _MGCopyMultipleAnswers, _MGGetBoolAnswer, _MGGetSInt32Answer, _MGGetSInt64Answer ]
+    symbols:         [ _MGCopyAnswer, _MGCopyAnswerWithError, _MGCopyMultipleAnswers, _MGGetBoolAnswer, _MGGetSInt32Answer, _MGGetSInt64Answer, _MGGetStringAnswer ]
 ...
 """
 

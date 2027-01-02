@@ -1,15 +1,15 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3603,6 +3603,47 @@
+@@ -3603,6 +3603,45 @@
      }
  }
  #endif
 +#if !TARGET_OS_OSX
-+// Guard -[CAMetalLayer setPixelFormat:] on iOS/iPadOS against genuinely unsupported pixel formats
-+// (e.g. RGBA8Unorm/invalid 0) while preserving all formats natively supported by CAMetalLayer and
-+// NativeAdrenoMetalV2 (BGRA8Unorm/sRGB, RGBA16Float, and XR10 552..555 shadow-backed formats) so
-+// WeatherUI/VFX/CLKUIMetalQuadView HDR pipelines do not hit a format/BPP mismatch or GPU hang.
++// Guard -[CAMetalLayer setPixelFormat:] on iOS/iPadOS against pixel formats rejected by 8-bit
++// IOMFB/QuartzCore (e.g. RGBA16Float 115, XR10 552..555, RGBA8Unorm 70/71, invalid 0) so
++// WeatherUI/VFX/CLKUIMetalQuadView do not throw NSInvalidArgumentException in
++// QuartzCore:-[CAMetalLayer setPixelFormat:] on 8-bit display pipelines.
 +__attribute__((constructor))
 +static void nm_v2_install_ios_metal_layer_pixel_format_guard(void) {
 +    @autoreleasepool {
@@ -25,12 +25,10 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
 +            const NSUInteger raw = static_cast<NSUInteger>(pf);
 +            const BOOL supported =
 +                (pf == MTLPixelFormatBGRA8Unorm) ||
-+                (pf == MTLPixelFormatBGRA8Unorm_sRGB) ||
-+                (pf == MTLPixelFormatRGBA16Float) ||
-+                (raw >= 552u && raw <= 555u);
++                (pf == MTLPixelFormatBGRA8Unorm_sRGB);
 +            if (!supported) {
 +                const MTLPixelFormat fallback =
-+                    (raw == 71u)
++                    (raw == 71u || raw == 553u || raw == 555u)
 +                        ? MTLPixelFormatBGRA8Unorm_sRGB
 +                        : MTLPixelFormatBGRA8Unorm;
 +                if (__atomic_fetch_add(&sLoggedCount, 1u, __ATOMIC_RELAXED) < 8u) {
@@ -49,7 +47,7 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
  #if TARGET_OS_OSX
  static inline uint64_t nm_v2_physical_memory_bytes(void) {
      static uint64_t sPhys = 0ULL;
-@@ -34748,9 +34789,19 @@
+@@ -34748,9 +34787,19 @@
                      if (outErr) *outErr = nm_make_error(prepRc, @"prepare_cpu_read failed on deferred copyFromBuffer");
                      return NO;
                  }

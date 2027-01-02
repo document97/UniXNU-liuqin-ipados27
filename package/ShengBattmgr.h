@@ -27,6 +27,11 @@ extern "C" {
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX 11u  /* BATT_CHG_CTRL_LIM_MAX */
 #define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u     /* BATT_CONSTANT_CURRENT (uA) */
 #define SHENG_BATTMGR_XM_PROP_FASTCHGMODE 0x26u   /* XM_PROP_FASTCHGMODE (38, liuqin-t-oss: 1 = 2:1 charge pump active) */
+#define SHENG_BATTMGR_XM_PROP_TX_IOUT 0x37u       /* XM_PROP_TX_IOUT (55, liuqin-t-oss: pen wireless TX output current mA) */
+#define SHENG_BATTMGR_XM_PROP_TX_VOUT 0x38u       /* XM_PROP_TX_VOUT (56, liuqin-t-oss: pen wireless TX output voltage mV) */
+#define SHENG_BATTMGR_XM_PROP_PEN_SOC 0x39u       /* XM_PROP_PEN_SOC (57, liuqin-t-oss: pen real battery SOC 0..100%) */
+#define SHENG_BATTMGR_XM_PROP_PEN_HALL3 0x3au     /* XM_PROP_PEN_HALL3 (58, liuqin-t-oss: magnetic dock hall sensor 3) */
+#define SHENG_BATTMGR_XM_PROP_PEN_HALL4 0x3bu     /* XM_PROP_PEN_HALL4 (59, liuqin-t-oss: magnetic dock hall sensor 4) */
 #define SHENG_BATTMGR_XM_PROP_THERMAL_REMOVE 0x53u /* XM_PROP_THERMAL_REMOVE (83, liuqin-t-oss: 80=WLS_END, 81=SHUTDOWN_DELAY, 82=FAKE_TEMP, 83=THERMAL_REMOVE) */
 #define SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE 0x57u /* XM_PROP_FB_BLANK_STATE (87, liuqin-t-oss: 86=THERMAL_TEMP, 87=FB_BLANK_STATE; 1=blank, 0=unblank) */
 #define SHENG_BATTMGR_XM_PROP_FG1_RM 0x78u         /* XM_PROP_FG1_RM (120, liuqin-t-oss dual BQ27Z561 master remaining mAh) */
@@ -50,7 +55,8 @@ enum {
      * thermal level/max, charge current, adapter real type, adapter max watts, PD verified,
      * pack 0 auth, slave auth (skipped on single-cell liuqin), input suspended. */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmThermalLevelMax, BmFastchgMode, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmThermalLevelMax, BmFastchgMode,
+    BmPenTxIout, BmPenTxVout, BmPenSoc, BmPenHall3, BmPenHall4, BmFields
 };
 
 typedef struct {

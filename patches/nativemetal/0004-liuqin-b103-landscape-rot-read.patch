@@ -1,0 +1,99 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15480,6 +15480,73 @@
+     return YES;
+ }
+ #endif
++
++// Initialize a GPU-rotated IOSurface's logical BO from its physical portrait backing on shader read
++// (including inside an active render pass, where an inline A2D blit cannot be emitted into cb->_batch).
++// Fixes 90-degree rotated / stale backdrop blur (CABackdropLayer / Control Center / Settings sidebar) in landscape.
++static BOOL nm_v2_init_gpu_rot_logical_oneshot(NMV2Texture *rotRoot) {
++    if (!rotRoot || rotRoot->_gpuRotMode == 0u ||
++        rotRoot->_gpuRotPhysView.token_id == 0ULL ||
++        rotRoot->_res.token_id == 0ULL) {
++        return YES;
++    }
++    if (rotRoot->_gpuRotLogicalInitialized) {
++        return YES;
++    }
++    NMV2DeviceState *st = nm_v2_state(rotRoot->_device);
++    if (!st || !st->_dev) {
++        return NO;
++    }
++    const uint32_t logW = (uint32_t)rotRoot->_desc.width;
++    const uint32_t logH = (uint32_t)rotRoot->_desc.height;
++    const uint32_t physW = (rotRoot->_gpuRotMode == 1u || rotRoot->_gpuRotMode == 3u) ? logH : logW;
++    const uint32_t physH = (rotRoot->_gpuRotMode == 1u || rotRoot->_gpuRotMode == 3u) ? logW : logH;
++    const uint8_t invRotMode = (uint8_t)((4u - (rotRoot->_gpuRotMode & 3u)) & 3u);
++    if (physW == 0u || physH == 0u || invRotMode == 0u) {
++        return YES;
++    }
++    NmV2CommandBatch *rotBatch = nullptr;
++    if (nm_v2_batch_create(st->_dev, &rotBatch) != NM_V2_OK || !rotBatch) {
++        return NO;
++    }
++    int32_t rc = nm_v2_batch_use_resource(
++        rotBatch, rotRoot->_gpuRotPhysView.token_id, rotRoot->_gpuRotPhysView.token_generation,
++        rotRoot->_gpuRotPhysView.token_kind, rotRoot->_gpuRotPhysView.token_flags, 0u);
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_use_resource(
++            rotBatch, rotRoot->_res.token_id, rotRoot->_res.token_generation,
++            rotRoot->_res.token_kind, rotRoot->_res.token_flags, 1u);
++    }
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_barrier(rotBatch, 1u, 1u);
++    }
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_blit_copy_texture_rotated(
++            rotBatch,
++            rotRoot->_gpuRotPhysView.token_id, rotRoot->_gpuRotPhysView.token_generation,
++            rotRoot->_gpuRotPhysView.token_kind, rotRoot->_gpuRotPhysView.token_flags,
++            rotRoot->_res.token_id, rotRoot->_res.token_generation,
++            rotRoot->_res.token_kind, rotRoot->_res.token_flags,
++            physW, physH, invRotMode);
++    }
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_barrier(rotBatch, 1u, 1u);
++    }
++    uint64_t waitFenceVal = 0ULL;
++    if (rc == NM_V2_OK) {
++        rc = nm_v2_batch_commit(st->_dev, rotBatch, &waitFenceVal);
++    }
++    nm_v2_batch_destroy(rotBatch);
++    if (rc != NM_V2_OK) {
++        return NO;
++    }
++    if (waitFenceVal != 0ULL) {
++        (void)nm_v2_wait_fence(st->_dev, waitFenceVal, nm_v2_fence_wait_timeout_ns());
++    }
++    rotRoot->_gpuRotLogicalInitialized = YES;
++    rotRoot->_diagGpuRotInitBlits += 1u;
++    return YES;
++}
+ 
+ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
+                                                  __unsafe_unretained NMV2Texture *tex,
+@@ -15511,13 +15578,19 @@
+     if (tex->_isBufferShadow) {
+         nm_v2_sync_buffer_shadow_tex(tex);
+     }
+-    if (isWrite) {
++    {
+         NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
+         if (rotRoot) {
+-            out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
++            if (isWrite) {
++                out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
++                return;
++            }
++            if (!rotRoot->_gpuRotLogicalInitialized) {
++                (void)nm_v2_init_gpu_rot_logical_oneshot(rotRoot);
++            }
+             return;
+         }
+     }
+     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+     // Plane 0 (shadow OR direct)
+     if (tex->_iosurfaceShadowRoot) {

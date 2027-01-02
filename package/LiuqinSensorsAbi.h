@@ -62,6 +62,24 @@ struct liuqin_pen_batch {
     struct liuqin_pen_sample entries[LIUQIN_PEN_RING_CAP];
 };
 
+#define LIUQIN_SLPI_PEN_DOCK_SYSCTL "kern.liuqin_slpi_pen_dock"
+#define LIUQIN_PEN_STATE_BAT_MASK   0x7Fu
+#define LIUQIN_PEN_STATE_ACTIVE     (1u << 8)
+#define LIUQIN_PEN_STATE_BLE        (1u << 9)
+#define LIUQIN_PEN_STATE_DOCKED     (1u << 10)
+#define LIUQIN_PEN_STATE_HUD_TRIG   (1u << 11)
+
+struct liuqin_pen_dock_state {
+    uint32_t seq;
+    uint32_t docked;     /* 1 = magnetically docked (!(!!hall3 && !!hall4)) */
+    uint32_t soc;        /* 0..100 real ADSP pen SOC, or 0x7F unknown */
+    uint32_t valid_mask; /* bit0=hall3, bit1=hall4, bit2=soc, bit3=tx_iout, bit4=tx_vout */
+    int32_t  tx_iout;    /* mA */
+    int32_t  tx_vout;    /* mV */
+    int32_t  hall3;
+    int32_t  hall4;
+};
+
 struct liuqin_pen_hid_diag {
     uint32_t stage;      /* 1=thread, 2=opened, 3=streaming */
     uint32_t dispatched; /* total stylus HID events dispatched */

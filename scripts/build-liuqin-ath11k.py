@@ -832,6 +832,72 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         '  if (now - C.bmiss_at >= 10000) { lx_log(4, "wifi: beacon miss and nothing received for 10 s: link lost"); C.bmiss_at = 0; teardown(1, 0); } }',
         'bmiss_10s',
     )
+    # 1b) b103: Wi-Fi scan watchdog, early-return scan_done(), BSS cache clear, wake liveness probe & quiet-link teardown
+    sta_rep(
+        '/* ---- scanning ---- */\n'
+        'static void do_scan(const u8 *ssid, u8 len) {\n'
+        '  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) return;',
+        '/* ---- scanning ---- */\n'
+        'static u64 g_scan_started_ms = 0;\n'
+        'static void send_nullfunc(void);\n'
+        'void nw_wifi_clear_bss_cache(void) {\n'
+        '  lock(); g_nbss = 0; nw_wifi_stats.bss_seen = 0; unlock();\n'
+        '}\n'
+        'void nw_wifi_on_wake(void) {\n'
+        '  u64 now = lx_now_ms();\n'
+        '  if (g_scan_running && g_scan_started_ms && (now - g_scan_started_ms) > 8000) {\n'
+        '    lx_log(4, "wifi: wake clearing stuck scan");\n'
+        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
+        '    if (g_ev.scan_done) g_ev.scan_done();\n'
+        '  }\n'
+        '  if (C.state == NW_STA_UP) {\n'
+        '    send_nullfunc();\n'
+        '    if (C.hb_quiet < 5) C.hb_quiet = 5;\n'
+        '  }\n'
+        '}\n'
+        'static void do_scan(const u8 *ssid, u8 len) {\n'
+        '  u64 scan_now = lx_now_ms();\n'
+        '  if (g_scan_running && g_scan_started_ms && (scan_now - g_scan_started_ms) > 15000) {\n'
+        '    lx_log(4, "wifi: clearing hung scan after %llu ms", (unsigned long long)(scan_now - g_scan_started_ms));\n'
+        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
+        '  }\n'
+        '  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) {\n'
+        '    if (!g_scan_running && g_ev.scan_done) g_ev.scan_done();\n'
+        '    return;\n'
+        '  }',
+        'b103_do_scan_guard',
+    )
+    sta_rep(
+        '  g_scan_running = 1; nw_wifi_stats.stage = 5;',
+        '  g_scan_running = 1; g_scan_started_ms = lx_now_ms(); nw_wifi_stats.stage = 5;',
+        'b103_scan_start_ts',
+    )
+    sta_rep(
+        'void nw_sta_scan_done(bool aborted) {\n'
+        '  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;',
+        'void nw_sta_scan_done(bool aborted) {\n'
+        '  g_scan_running = 0; g_scan_started_ms = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;',
+        'b103_scan_done_ts',
+    )
+    sta_rep(
+        '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; if (n % 10) return; nw_wifi_htt_stats(37); }\n'
+        '  else C.hb_quiet++;',
+        '  if (g_scan_running && g_scan_started_ms && (now - g_scan_started_ms) > 15000) {\n'
+        '    lx_log(4, "wifi: heartbeat clearing stuck scan");\n'
+        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
+        '    if (g_ev.scan_done) g_ev.scan_done();\n'
+        '  }\n'
+        '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; if (n % 10) return; nw_wifi_htt_stats(37); }\n'
+        '  else {\n'
+        '    C.hb_quiet++;\n'
+        '    if (C.hb_quiet == 4) { send_nullfunc(); }\n'
+        '    else if (C.hb_quiet >= 8) {\n'
+        '      lx_log(4, "wifi: %u quiet seconds with no beacons/frames: tearing down dead AP link", C.hb_quiet);\n'
+        '      C.bmiss_at = 0; C.hb_quiet = 0; teardown(1, 0); return;\n'
+        '    }\n'
+        '  }',
+        'b103_heartbeat_liveness',
+    )
     # 2) Queue 802.11 Block Ack (ADDBA Request / DELBA) Action frames from RX context
     #    and execute ampdu_action + ADDBA Response in drain_ba() on the worker loop
     #    (avoids sleeping WMI calls inside the RX handler while still programming REO BA).

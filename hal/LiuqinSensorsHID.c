@@ -1720,6 +1720,9 @@ pen_thread(void *ctx)
     int pen_mib[4] = {0, 0, 0, 0};
     size_t pen_mib_len = 4;
     bool has_pen_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_SYSCTL, pen_mib, &pen_mib_len) == 0);
+    int dock_mib[4] = {0, 0, 0, 0};
+    size_t dock_mib_len = 4;
+    bool has_dock_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_DOCK_SYSCTL, dock_mib, &dock_mib_len) == 0);
 
     mach_timebase_info_data_t tb = {0, 0};
     mach_timebase_info(&tb);
@@ -1737,7 +1740,10 @@ pen_thread(void *ctx)
     double last_squeeze_ms = -1000.0;
     double last_active_ms = -60000.0;
     double last_notify_ms = -60000.0;
+    double last_dock_poll_ms = -1000.0;
     uint32_t last_bat = LIUQIN_PEN_BAT_UNKNOWN;
+    uint32_t last_docked = 0u;
+    uint32_t last_dock_seq = 0u;
     int pen_notify_tok = -1;
     (void)notify_register_check(LIUQIN_PEN_NOTIFY_NAME, &pen_notify_tok);
     bool squeeze_active = false;
@@ -1745,6 +1751,60 @@ pen_thread(void *ctx)
     memset(&prev, 0, sizeof(prev));
 
     for (;;) {
+        const double loop_now_ms = (double)mach_absolute_time() * tick_to_ms;
+        if ((loop_now_ms - last_dock_poll_ms) >= 200.0) {
+            last_dock_poll_ms = loop_now_ms;
+            if (!has_dock_mib) {
+                dock_mib_len = 4;
+                has_dock_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_DOCK_SYSCTL, dock_mib, &dock_mib_len) == 0);
+            }
+            if (has_dock_mib) {
+                struct liuqin_pen_dock_state dock;
+                size_t dlen = sizeof(dock);
+                if (sysctl(dock_mib, (u_int)dock_mib_len, &dock, &dlen, NULL, 0) == 0 &&
+                    dlen == sizeof(dock) && dock.seq != last_dock_seq) {
+                    last_dock_seq = dock.seq;
+                    const uint32_t docked = dock.docked ? 1u : 0u;
+                    const bool dock_attach = (docked != 0u && last_docked == 0u);
+                    const bool dock_changed = (docked != last_docked);
+                    const bool soc_valid = (dock.soc <= 100u);
+                    const bool bat_changed = (soc_valid && dock.soc != last_bat);
+                    if (bat_changed) {
+                        last_bat = dock.soc;
+                        stylus_update_battery_property(dock.soc);
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] ADSP dock=%u soc=%u%% hall=%d,%d tx=%dmA/%dmV",
+                            docked, dock.soc, dock.hall3, dock.hall4, dock.tx_iout, dock.tx_vout);
+                    } else if (dock_changed) {
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] ADSP dock=%u soc=%u hall=%d,%d tx=%dmA/%dmV",
+                            docked, dock.soc, dock.hall3, dock.hall4, dock.tx_iout, dock.tx_vout);
+                    }
+                    last_docked = docked;
+                    if (dock_changed || bat_changed) {
+                        const bool trigger_hud = dock_attach || (docked != 0u && bat_changed);
+                        if (pen_notify_tok >= 0) {
+                            uint64_t existing = 0ULL;
+                            (void)notify_get_state(pen_notify_tok, &existing);
+                            const uint64_t ble_conn = (existing & (uint64_t)LIUQIN_PEN_STATE_BLE);
+                            const uint64_t existing_bat = existing & 0xFFULL;
+                            uint64_t out_bat = (last_bat <= 100u) ? (uint64_t)last_bat :
+                                               (ble_conn ? existing_bat : 0xFFULL);
+                            uint64_t ts_sec = (uint64_t)((uint32_t)time(NULL));
+                            uint64_t packed = (out_bat & 0xFFULL) |
+                                              ((docked || ((loop_now_ms - last_active_ms) < 60000.0)) ? (uint64_t)LIUQIN_PEN_STATE_ACTIVE : 0ULL) |
+                                              ble_conn |
+                                              (docked ? (uint64_t)LIUQIN_PEN_STATE_DOCKED : 0ULL) |
+                                              (trigger_hud ? (uint64_t)LIUQIN_PEN_STATE_HUD_TRIG : 0ULL) |
+                                              (ts_sec << 16);
+                            (void)notify_set_state(pen_notify_tok, packed);
+                        }
+                        (void)notify_post(LIUQIN_PEN_NOTIFY_NAME);
+                        last_notify_ms = loop_now_ms;
+                    }
+                }
+            }
+        }
         uint32_t wseq = 0;
         if (!read_pen_seq(pen_mib, pen_mib_len, has_pen_mib, &wseq)) {
             if (!has_pen_mib) {
@@ -1786,25 +1846,24 @@ pen_thread(void *ctx)
             }
             last_seq = cur->seq;
             if (cur->range != 0u) {
-                const uint32_t cur_bat = ((uint32_t)cur->flags >> LIUQIN_PEN_FLAGS_BAT_SHIFT) & LIUQIN_PEN_FLAGS_BAT_MASK;
                 const bool woke = (now_ms - last_active_ms) > 20000.0;
-                const bool bat_changed = (cur_bat <= 100u && cur_bat != last_bat);
-                if (bat_changed) {
-                    last_bat = cur_bat;
-                    stylus_update_battery_property(cur_bat);
-                    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] NT36532 battery=%u%%", cur_bat);
-                }
                 last_active_ms = now_ms;
-                if ((woke || bat_changed) && (now_ms - last_notify_ms) > 1000.0) {
+                /* Normal writing updates ACTIVE state only (never sets LIUQIN_PEN_STATE_HUD_TRIG). */
+                if (woke && (now_ms - last_notify_ms) > 1000.0) {
                     last_notify_ms = now_ms;
                     if (pen_notify_tok >= 0) {
                         uint64_t existing = 0ULL;
                         (void)notify_get_state(pen_notify_tok, &existing);
-                        const uint64_t ble_conn = (existing & (1ULL << 9));
+                        const uint64_t ble_conn = (existing & (uint64_t)LIUQIN_PEN_STATE_BLE);
                         const uint64_t existing_bat = existing & 0xFFULL;
-                        uint64_t out_bat = (cur_bat <= 100u) ? (uint64_t)cur_bat : (ble_conn ? existing_bat : 0xFFULL);
+                        uint64_t out_bat = (last_bat <= 100u) ? (uint64_t)last_bat :
+                                           (ble_conn ? existing_bat : 0xFFULL);
                         uint64_t ts_sec = (uint64_t)((uint32_t)time(NULL));
-                        uint64_t packed = (out_bat & 0xFFULL) | (1ULL << 8) | ble_conn | (ts_sec << 16);
+                        uint64_t packed = (out_bat & 0xFFULL) |
+                                          (uint64_t)LIUQIN_PEN_STATE_ACTIVE |
+                                          ble_conn |
+                                          (last_docked ? (uint64_t)LIUQIN_PEN_STATE_DOCKED : 0ULL) |
+                                          (ts_sec << 16);
                         (void)notify_set_state(pen_notify_tok, packed);
                     }
                     (void)notify_post(LIUQIN_PEN_NOTIFY_NAME);
