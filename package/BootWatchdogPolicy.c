@@ -40,8 +40,11 @@ static const char lite_jobs[]=
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
- // Crash-looping daemon on iPadOS 27 hardware (b19: consecutiveCrashCount=13 in NSManagedObjectModel _initWithContentsOfURL:options:).
- "com.apple.gamed";
+ // Crash-looping daemons on iPadOS 27 hardware:
+ // - com.apple.gamed (b19: consecutiveCrashCount=13 in NSManagedObjectModel _initWithContentsOfURL:options:).
+ // - com.apple.MTLAssetUpgraderD (b101: 25x SIGABRT in +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]
+ //   because NativeAdrenoMetalV2 does not support MTLBinaryArchive and has no Apple GPU targetDeviceArchitecture).
+ "com.apple.gamed,com.apple.MTLAssetUpgraderD";
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:
