@@ -790,10 +790,25 @@ static void recordPaths(const nvt_touch_core &core, touch_trace_row frame) {
 }
 
 static volatile uint32_t gDisplayWakeSeq = 0;
+static volatile uint64_t gLastDisplayWakeTicks = 0;
+static uint32_t gTouchIrqCfg = 0;
 
 extern "C" void sheng_touch_post_display_wake(void) {
+    uint64_t debounceTicks = 0;
+    nanoseconds_to_absolutetime(500000000ull, &debounceTicks);
+    const uint64_t now = mach_absolute_time();
+    const uint64_t prev = __atomic_load_n(&gLastDisplayWakeTicks, __ATOMIC_ACQUIRE);
+    if (prev != 0 && (now - prev) < debounceTicks) return;
+    __atomic_store_n(&gLastDisplayWakeTicks, now, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gDisplayWakeSeq, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
+}
+
+static void rearmTouchIrq() {
+    if (!gTouchPin || !gTouchIrqCfg) return;
+    gTouchPin[0x8 / 4] = gTouchIrqCfg | 1u;
+    gTouchPin[0xc / 4] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void touchIrq(void *) {
@@ -809,6 +824,7 @@ static bool armTouchIrq(Session &s) {
     uint32_t cfg = gTouchPin[0x8 / 4];
     cfg &= ~((7u << 5) | (3u << 2) | (1u << 1) | 1u);
     cfg |= (3u << 5) | (1u << 2) | (1u << 1) | (1u << 4);   // application processor, rising edge, polarity high, raw status on
+    gTouchIrqCfg = cfg;
     gTouchPin[0x8 / 4] = cfg;
     gTouchPin[0xc / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1065,6 +1081,22 @@ static void touchThread(void *, wait_result_t) {
             lastReloadAttempt = now;
             if (prevCount > 0) {publish(0, nullptr); prevCount = 0;}
             if (prevPenRange) {publishPen(0, 0, lastPenX, lastPenY, 0, 0, 0, 0); prevPenRange = false;}
+            // Re-vote QUPv3 SPI clocks and TLMM SPI pins in case platform-sleep or display blanking gated them.
+            if (s->gcc.va) {
+                wr32(s->gcc.va, TB_GCC_GPLL0_ENABLE, rd32(s->gcc.va, TB_GCC_GPLL0_ENABLE) | 1u);
+                for (unsigned i = 0; i < 1000 && !(rd32(s->gcc.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
+                wr32(s->gcc.va, TB_GCC_VOTE_ENABLE, rd32(s->gcc.va, TB_GCC_VOTE_ENABLE) | TB_VOTE_ALL);
+                for (unsigned i = 0; i < 500; ++i) {
+                    if (!(rd32(s->gcc.va, TB_HALT_CORE) & TB_CBCR_CLK_OFF) &&
+                        !(rd32(s->gcc.va, TB_HALT_CORE_2X) & TB_CBCR_CLK_OFF) &&
+                        !(rd32(s->gcc.va, TB_HALT_S4) & TB_CBCR_CLK_OFF)) break;
+                    IODelay(10);
+                }
+            }
+            if (s->tlmmSpi.va) {
+                const uint32_t spiCfg = tb_pin_cfg(TB_FUNC_QUP0_SE4, TB_DRIVE_6MA);
+                for (unsigned i = 0; i < 4; ++i) wr32(s->tlmmSpi.va, i * TB_GPIO_STRIDE, spiCfg);
+            }
             IOSleep(15);
             if (engReset) {
                 (void)nvt_write_byte(&s->chip, 0x7FFF80, 0x5A);
@@ -1074,14 +1106,11 @@ static void touchThread(void *, wait_result_t) {
             const int wr = nvt_download_firmware(&s->chip, &activeFw);
             struct nvt_fw_info wakeInfo = {};
             const int ir = (wr == 0) ? nvt_get_fw_info(&s->chip, &wakeInfo) : wr;
-            if (wr == 0 && penWanted) enablePen(*s);
-            if (gTouchPin) {
-                gTouchPin[0xc / 4] = 0;
-                __asm__ volatile("dsb sy" ::: "memory");
-            }
+            if (wr == 0 && ir == 0 && wakeInfo.fw_ver != 0 && penWanted) enablePen(*s);
+            rearmTouchIrq();
             IOLog("liuqin touch: reload(%s) dl=%d fw_info=%d ver=0x%02x pid=0x%04x\n",
                   reason, wr, ir, wakeInfo.fw_ver, wakeInfo.pid);
-            if (wr == 0) {
+            if (wr == 0 && ir == 0 && wakeInfo.fw_ver != 0) {
                 needFwReload = false;
                 needPenReenable = false;
                 consecutiveBusErrs = 0;
@@ -1112,7 +1141,7 @@ static void touchThread(void *, wait_result_t) {
             if (curWake != seenWake) {
                 seenWake = curWake;
                 lastReloadAttempt = 0;   // allow immediate reload on display wake
-                reloadTouchFirmware("display-wake", false);
+                reloadTouchFirmware("display-wake", true);
                 seen = gTouchIrqEvents;
                 if ((rd32(s->tlmmIrq.va, 4) & 1) == 0) continue;
             }
@@ -1121,9 +1150,16 @@ static void touchThread(void *, wait_result_t) {
                 seen = gTouchIrqEvents;
                 continue;
             }
-            // Periodic liveness probe while idle (every ~2 s): catches silent TDDI SRAM reset that emits 0x00/0xFF instead of 0x77 ESD.
+            // Periodic liveness probe while idle (every ~2 s): catches disturbed TLMM IRQ enable or silent TDDI SRAM reset.
             if (wokeByTimeout && prevCount == 0 && !prevPenRange && ++idleHealthTicks >= 4) {
                 idleHealthTicks = 0;
+                if (gTouchPin && gTouchIrqCfg) {
+                    const uint32_t curCfg = gTouchPin[0x8 / 4];
+                    if ((curCfg & 1u) == 0 || (curCfg & ~1u) != (gTouchIrqCfg & ~1u)) {
+                        rearmTouchIrq();
+                        IOLog("liuqin touch: restored TLMM IRQ cfg 0x%08x -> 0x%08x\n", curCfg, gTouchIrqCfg | 1u);
+                    }
+                }
                 struct nvt_fw_info chk = {};
                 if (nvt_get_fw_info(&s->chip, &chk) != 0 || chk.fw_ver == 0) {
                     reloadTouchFirmware("fw-dead", true);

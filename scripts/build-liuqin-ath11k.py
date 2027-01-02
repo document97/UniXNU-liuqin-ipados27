@@ -832,23 +832,31 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         '  if (now - C.bmiss_at >= 10000) { lx_log(4, "wifi: beacon miss and nothing received for 10 s: link lost"); C.bmiss_at = 0; teardown(1, 0); } }',
         'bmiss_10s',
     )
-    # 1b) b103: Wi-Fi scan watchdog, early-return scan_done(), BSS cache clear, wake liveness probe & quiet-link teardown
+    # 1b) b103: Wi-Fi scan watchdog, cancel_hw_scan sync, -110 backoff, no double scan_done, BSS cache clear & wake liveness
     sta_rep(
         '/* ---- scanning ---- */\n'
         'static void do_scan(const u8 *ssid, u8 len) {\n'
         '  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) return;',
         '/* ---- scanning ---- */\n'
         'static u64 g_scan_started_ms = 0;\n'
+        'static u64 g_scan_backoff_until = 0;\n'
         'static void send_nullfunc(void);\n'
+        'static void cancel_stuck_scan(const char *why) {\n'
+        '  lx_log(4, "wifi: %s clearing stuck scan", why);\n'
+        '  if (g_ops && g_ops->cancel_hw_scan && g_hw && g_vif) g_ops->cancel_hw_scan(g_hw, g_vif);\n'
+        '  if (g_scan_running) {\n'
+        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
+        '    if (g_ev.scan_done) g_ev.scan_done();\n'
+        '  }\n'
+        '  g_scan_backoff_until = lx_now_ms() + 1500;\n'
+        '}\n'
         'void nw_wifi_clear_bss_cache(void) {\n'
         '  lock(); g_nbss = 0; nw_wifi_stats.bss_seen = 0; unlock();\n'
         '}\n'
         'void nw_wifi_on_wake(void) {\n'
         '  u64 now = lx_now_ms();\n'
         '  if (g_scan_running && g_scan_started_ms && (now - g_scan_started_ms) > 8000) {\n'
-        '    lx_log(4, "wifi: wake clearing stuck scan");\n'
-        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
-        '    if (g_ev.scan_done) g_ev.scan_done();\n'
+        '    cancel_stuck_scan("wake");\n'
         '  }\n'
         '  if (C.state == NW_STA_UP) {\n'
         '    send_nullfunc();\n'
@@ -858,8 +866,12 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         'static void do_scan(const u8 *ssid, u8 len) {\n'
         '  u64 scan_now = lx_now_ms();\n'
         '  if (g_scan_running && g_scan_started_ms && (scan_now - g_scan_started_ms) > 15000) {\n'
-        '    lx_log(4, "wifi: clearing hung scan after %llu ms", (unsigned long long)(scan_now - g_scan_started_ms));\n'
-        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
+        '    cancel_stuck_scan("do_scan");\n'
+        '    scan_now = lx_now_ms();\n'
+        '  }\n'
+        '  if (g_scan_backoff_until && scan_now < g_scan_backoff_until) {\n'
+        '    if (!g_scan_running && g_ev.scan_done) g_ev.scan_done();\n'
+        '    return;\n'
         '  }\n'
         '  if (!g_hw || !g_vif || g_scan_running || g_connect_waits || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP)) {\n'
         '    if (!g_scan_running && g_ev.scan_done) g_ev.scan_done();\n'
@@ -873,6 +885,15 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         'b103_scan_start_ts',
     )
     sta_rep(
+        '  if (r) { lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r; g_scan_running = 0; if (g_ev.scan_done) g_ev.scan_done(); }',
+        '  if (r) {\n'
+        '    lx_log(3, "wifi: scan request failed: %d", r); nw_wifi_stats.last_err = r;\n'
+        '    if (r == -110 || r == -16) g_scan_backoff_until = lx_now_ms() + 1500;\n'
+        '    if (g_scan_running) { g_scan_running = 0; g_scan_started_ms = 0; if (g_ev.scan_done) g_ev.scan_done(); }\n'
+        '  }',
+        'b103_scan_fail_nodup',
+    )
+    sta_rep(
         'void nw_sta_scan_done(bool aborted) {\n'
         '  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;',
         'void nw_sta_scan_done(bool aborted) {\n'
@@ -883,9 +904,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; if (n % 10) return; nw_wifi_htt_stats(37); }\n'
         '  else C.hb_quiet++;',
         '  if (g_scan_running && g_scan_started_ms && (now - g_scan_started_ms) > 15000) {\n'
-        '    lx_log(4, "wifi: heartbeat clearing stuck scan");\n'
-        '    g_scan_running = 0; g_scan_started_ms = 0;\n'
-        '    if (g_ev.scan_done) g_ev.scan_done();\n'
+        '    cancel_stuck_scan("heartbeat");\n'
         '  }\n'
         '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; if (n % 10) return; nw_wifi_htt_stats(37); }\n'
         '  else {\n'

@@ -135,6 +135,7 @@ void seIrq(void *context) {
 // Strongly defined by GopFramebuffer (NativeLegacyDisplay.cpp in 9c23b508+).
 extern "C" volatile uint32_t native_legacy_panel_off;
 extern "C" void sheng_battery_panel_blank(int blank) __attribute__((weak_import));
+extern "C" void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
@@ -237,6 +238,7 @@ class ShengBacklight : public IOService {
                 const uint8_t val = e.sendingBlEn ? (uint8_t)(e.blEnInit | kBlEnBit) : (uint8_t)(e.blEnInit & (uint8_t)(~kBlEnBit));
                 __atomic_store_n(&native_legacy_panel_off, e.sendingBlEn == 0 ? 1u : 0u, __ATOMIC_RELEASE);
                 if (&sheng_battery_panel_blank) sheng_battery_panel_blank(e.sendingBlEn == 0 ? 1 : 0);
+                if (e.sendingBlEn == 1 && &sheng_touch_post_display_wake) sheng_touch_post_display_wake();
                 IOLog("liuqin backlight: BL_EN -> %d (reg=0x%02x tgt=%u)\n", (int)e.sendingBlEn, (unsigned)val, target);
                 if (e.sendingBlEn == 1 && e.written != (int32_t)target) {
                     e.sending = target;
@@ -721,6 +723,7 @@ extern "C" void sheng_display_standby_notify(bool off) {
     IOLog("liuqin backlight: display %s, panel %s\n", off ? "blanked" : "active", off ? "dark" : "restored");
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
     if (!off && &liuqin_gpu_display_notify) liuqin_gpu_display_notify(false);
+    if (!off && &sheng_touch_post_display_wake) sheng_touch_post_display_wake();
     liuqin_display_standby_notify(off);
 }
 
