@@ -525,7 +525,7 @@ void publish(unsigned count, const nvt_contact *c) {
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
 }
 
-void publishPen(uint32_t range, uint32_t touch, int x, int y, uint32_t pressure, int tiltX, int tiltY, uint32_t buttons) {
+void publishPen(uint32_t range, uint32_t touch, int x, int y, uint32_t pressure, int tiltX, int tiltY, uint32_t buttons, uint32_t bat = 0x7Fu) {
     loadTouchOrientation();
     if (gSwapXY) {
         int nx = (int)((long long)y * (TB_PANEL_X_MAX - 1) / (TB_PANEL_Y_MAX - 1));
@@ -556,7 +556,8 @@ void publishPen(uint32_t range, uint32_t touch, int x, int y, uint32_t pressure,
                              static_cast<int8_t>(tiltX), static_cast<int8_t>(tiltY),
                              static_cast<uint8_t>(range ? 1u : 0u),
                              static_cast<uint8_t>(touch ? 1u : 0u),
-                             static_cast<uint8_t>(buttons & 0x03u), 1u);
+                             static_cast<uint8_t>(buttons & 0x03u),
+                             static_cast<uint8_t>(1u | (((bat <= 100u ? bat : 0x7Fu) & 0x7Fu) << 1)));
     }
     if (void (*sink)(void *) = __atomic_load_n(&gPenSink, __ATOMIC_ACQUIRE)) sink(gPenSinkContext);
 }
@@ -1247,7 +1248,7 @@ static void touchThread(void *, wait_result_t) {
                         lastPenY = scaledY;
                         if (inRange != 0) lastPenActiveTicks = mach_absolute_time();
                         if (inRange || prevPenRange) {
-                            publishPen(inRange, touch, scaledX, scaledY, pressure, safeTiltX, safeTiltY, btns);
+                            publishPen(inRange, touch, scaledX, scaledY, pressure, safeTiltX, safeTiltY, btns, bat);
                             prevPenRange = (inRange != 0);
                         }
                     }

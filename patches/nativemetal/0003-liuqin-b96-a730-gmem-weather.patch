@@ -1,43 +1,15 @@
-diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
---- a/cpp/pm4-a740/src/emitter.cpp
-+++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -6031,14 +6031,14 @@
-                             //   CCU_CLEAN_COLOR and only 1x tile load + 1x tile store (~6x less DRAM BW).
-                             const bool a750_linear_fb_candidate =
-                                 !sDisableA750LinearFbGmem &&
--                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
-+                                (limits.chip_id == NM_ADRENO750_CHIP_ID || limits.chip_id == NM_ADRENO730V3_CHIP_ID) &&
-                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
-                                 !rp.has_depth_stencil &&
-                                 (rp.color_count == 1u) &&
-                                 (rp.colors[0].layout == NM_LAYOUT_LINEAR) &&
-                                 fb_has_loaded_color &&
-                                 (fb_rp_pixels >= 2000000ULL) &&
--                                (gmem_active_tiles <= 12u) &&
-+                                (gmem_active_tiles <= (limits.chip_id == NM_ADRENO730V3_CHIP_ID ? 16u : 12u)) &&
-                                 (fb_fetch_barrier_count >= 1u) &&
-                                 (pass_draw_count <= 32u);
-                             bool a750_linear_heavy_fb_keep_gmem = false;
-@@ -6066,7 +6066,7 @@
-                             // the full surface, turning 35-79 draw passes into 35-73ms!).
-                             const bool a750_vsc_fb_keep_gmem =
-                                 !sDisableA750FbVsc &&
--                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
-+                                (limits.chip_id == NM_ADRENO750_CHIP_ID || limits.chip_id == NM_ADRENO730V3_CHIP_ID) &&
-                                 vsc_pipes_ok &&
-                                 !has_general_midpass_barrier &&
-                                 (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3541,6 +3541,41 @@
+@@ -3603,6 +3603,47 @@
      }
  }
  #endif
 +#if !TARGET_OS_OSX
-+// Guard -[CAMetalLayer setPixelFormat:] on iOS/iPadOS against unsupported wide-color/XR10/HDR
-+// or invalid pixel formats (e.g. Weather.app CLKUIMetalQuadView / NUNIAstronomyVistaView
-+// throwing NSInvalidArgumentException when requesting XR10/extended formats on sRGB BGRA8 scanout).
++// Guard -[CAMetalLayer setPixelFormat:] on iOS/iPadOS against genuinely unsupported pixel formats
++// (e.g. RGBA8Unorm/invalid 0) while preserving all formats natively supported by CAMetalLayer and
++// NativeAdrenoMetalV2 (BGRA8Unorm/sRGB, RGBA16Float, and XR10 552..555 shadow-backed formats) so
++// WeatherUI/VFX/CLKUIMetalQuadView HDR pipelines do not hit a format/BPP mismatch or GPU hang.
 +__attribute__((constructor))
 +static void nm_v2_install_ios_metal_layer_pixel_format_guard(void) {
 +    @autoreleasepool {
@@ -50,10 +22,15 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
 +            reinterpret_cast<void (*)(id, SEL, MTLPixelFormat)>(method_getImplementation(mSetPf));
 +        static uint32_t sLoggedCount = 0u;
 +        method_setImplementation(mSetPf, imp_implementationWithBlock(^void(id selfObj, MTLPixelFormat pf) {
-+            if (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB) {
-+                const NSUInteger raw = static_cast<NSUInteger>(pf);
++            const NSUInteger raw = static_cast<NSUInteger>(pf);
++            const BOOL supported =
++                (pf == MTLPixelFormatBGRA8Unorm) ||
++                (pf == MTLPixelFormatBGRA8Unorm_sRGB) ||
++                (pf == MTLPixelFormatRGBA16Float) ||
++                (raw >= 552u && raw <= 555u);
++            if (!supported) {
 +                const MTLPixelFormat fallback =
-+                    (raw == 71u || raw == 553u || raw == 555u)
++                    (raw == 71u)
 +                        ? MTLPixelFormatBGRA8Unorm_sRGB
 +                        : MTLPixelFormatBGRA8Unorm;
 +                if (__atomic_fetch_add(&sLoggedCount, 1u, __ATOMIC_RELAXED) < 8u) {
@@ -72,3 +49,26 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
  #if TARGET_OS_OSX
  static inline uint64_t nm_v2_physical_memory_bytes(void) {
      static uint64_t sPhys = 0ULL;
+@@ -34748,9 +34789,19 @@
+                     if (outErr) *outErr = nm_make_error(prepRc, @"prepare_cpu_read failed on deferred copyFromBuffer");
+                     return NO;
+                 }
+-                memmove((uint8_t *)d->_res.cpu_ptr + destinationOffset,
+-                        (const uint8_t *)s->_res.cpu_ptr + sourceOffset,
+-                        (size_t)size);
++                const uint64_t srcLim = s->_res.size_bytes;
++                const uint64_t dstLim = d->_res.size_bytes;
++                if ((uint64_t)sourceOffset > srcLim || (uint64_t)size > srcLim - (uint64_t)sourceOffset ||
++                    (uint64_t)destinationOffset > dstLim || (uint64_t)size > dstLim - (uint64_t)destinationOffset) {
++                    [st _endDirectCpuCacheScope:cpuScope writeRanges:{} writeExtraTokens:{}];
++                    if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred copyFromBuffer out of bounds");
++                    return NO;
++                }
++                if (size > 0) {
++                    memmove((uint8_t *)d->_res.cpu_ptr + destinationOffset,
++                            (const uint8_t *)s->_res.cpu_ptr + sourceOffset,
++                            (size_t)size);
++                }
+                 if (hasDSub) [st _invalidateShadowRootsOverlappingRange:dSub];
+                 [st _endDirectCpuCacheScope:cpuScope writeRanges:scopeRanges writeExtraTokens:scopeTokens];
+                 return YES;

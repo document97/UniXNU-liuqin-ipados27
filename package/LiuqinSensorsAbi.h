@@ -36,6 +36,11 @@ struct liuqin_slpi_hid_diag {
 #define LIUQIN_SLPI_PEN_DIAG_SYSCTL "kern.liuqin_slpi_pen_diag"
 #define LIUQIN_PEN_RING_CAP         32
 #define LIUQIN_PEN_FLAG_TILT_VALID  (1u << 0)
+/* Bits 1..7 of flags encode NT36532 pen battery percent (0..100, or 0x7F = unknown). */
+#define LIUQIN_PEN_FLAGS_BAT_SHIFT  1u
+#define LIUQIN_PEN_FLAGS_BAT_MASK   0x7Fu
+#define LIUQIN_PEN_BAT_UNKNOWN      0x7Fu
+#define LIUQIN_PEN_NOTIFY_NAME      "org.unixnu.liuqin.pen.state"
 
 struct liuqin_pen_sample {
     uint64_t time;      /* mach_absolute_time() */

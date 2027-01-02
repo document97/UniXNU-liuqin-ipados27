@@ -80,7 +80,7 @@ workflows:
           fi
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$PATH"
           echo "PATH=$PATH" >> "$CM_ENV"
-          if [ ! -f "$CACHE_ROOT/runtime-nm5/gpuaddon.bin" ]; then
+          if [ ! -f "$CACHE_ROOT/runtime-nm6/gpuaddon.bin" ]; then
             if ! command -v rustup >/dev/null; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             fi
@@ -202,9 +202,11 @@ workflows:
           set -eo pipefail
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$HOME/.cargo/bin:$PATH"
           cd "$WORK_ROOT/UniXNU"
-          CACHE_DIR="$CACHE_ROOT/runtime-nm5"
+          CACHE_DIR="$CACHE_ROOT/runtime-nm6"
           mkdir -p "$CACHE_DIR"
-          if [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-nm4/appsync-signer" ]; then
+          if [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-nm5/appsync-signer" ]; then
+            cp -R "$CACHE_ROOT/runtime-nm5/appsync-signer" "$CACHE_DIR/appsync-signer"
+          elif [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-nm4/appsync-signer" ]; then
             cp -R "$CACHE_ROOT/runtime-nm4/appsync-signer" "$CACHE_DIR/appsync-signer"
           elif [ ! -d "$CACHE_DIR/appsync-signer" ] && [ -d "$CACHE_ROOT/runtime-nm3/appsync-signer" ]; then
             cp -R "$CACHE_ROOT/runtime-nm3/appsync-signer" "$CACHE_DIR/appsync-signer"

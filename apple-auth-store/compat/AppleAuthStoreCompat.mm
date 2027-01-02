@@ -112,6 +112,7 @@ static bool g_is_cloudd = false;
 static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
 static bool g_is_nehelper = false;
+static bool g_is_springboard = false;
 static bool g_fp_ipc_active = false;
 static bool g_disabled = false;
 static bool g_needs_kc_compat = false;
@@ -20793,6 +20794,782 @@ rw_load_storefront(void)
 	}
 }
 
+/* =========================================================================
+ * Xiaomi Smart Pen BLE GATT + NT36532 Battery + Battery Widget + Settings
+ * Bluetooth + Crash-Safe SpringBoard Top-Pill HUD (liuqin-b102).
+ * ========================================================================= */
+#define RW_PEN_NOTIFY_NAME "org.unixnu.liuqin.pen.state"
+#define RW_PEN_BAT_UNKNOWN 0xFF
+
+typedef id (*rw_pen_init0_fn_t)(__attribute__((ns_consumed)) id, SEL) __attribute__((ns_returns_retained));
+typedef id (*rw_pen_init1_id_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+typedef id (*rw_pen_init_rect_fn_t)(__attribute__((ns_consumed)) id, SEL, struct rw_cgrect) __attribute__((ns_returns_retained));
+typedef id (*rw_pen_init3_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id) __attribute__((ns_returns_retained));
+
+static int g_rw_pen_notify_tok = -1;
+static int g_rw_pen_bat = RW_PEN_BAT_UNKNOWN;
+static bool g_rw_pen_connected = false;
+static bool g_rw_pen_ble_connected = false;
+static double g_rw_pen_last_hud_sec = -1000.0;
+static int g_rw_pen_last_hud_bat = RW_PEN_BAT_UNKNOWN;
+static bool g_rw_pen_last_hud_ble = false;
+static id g_rw_pen_hud_window = nil;
+static id g_rw_pen_bc_device = nil;
+static id g_rw_pen_ble_delegate = nil;
+static id g_rw_pen_ble_central = nil;
+static id g_rw_pen_ble_peripheral = nil;
+static dispatch_queue_t g_rw_pen_ble_queue = nil;
+static bool g_rw_pen_ble_scanning = false;
+static volatile int g_rw_pen_pref_bt_hooked = 0;
+static volatile int g_rw_pen_pref_in_add_img = 0;
+static volatile int g_rw_pen_pref_rehook_armed = 0;
+static volatile int g_rw_pen_sb_bc_hooked = 0;
+
+static bool
+rw_pen_name_matches(NSString *name)
+{
+	if (name == nil || ![name isKindOfClass:[NSString class]] || name.length == 0) {
+		return false;
+	}
+	NSString *low = [name lowercaseString];
+	if ([low containsString:@"xiaomi"] &&
+	    ([low containsString:@"pen"] || [low containsString:@"stylus"])) {
+		return true;
+	}
+	return [low containsString:@"mi smart pen"] ||
+	       [low containsString:@"focus pen"] ||
+	       [low containsString:@"smart pen"];
+}
+
+static void
+rw_pen_ensure_notify_tok(void)
+{
+	if (g_rw_pen_notify_tok < 0) {
+		(void)notify_register_check(RW_PEN_NOTIFY_NAME, &g_rw_pen_notify_tok);
+	}
+}
+
+static void
+rw_pen_read_shared_state(int *out_bat, bool *out_conn, bool *out_ble, uint32_t *out_ts)
+{
+	rw_pen_ensure_notify_tok();
+	uint64_t packed = 0ULL;
+	if (g_rw_pen_notify_tok >= 0) {
+		(void)notify_get_state(g_rw_pen_notify_tok, &packed);
+	}
+	int bat = (int)(packed & 0xFFULL);
+	if (bat > 100) bat = RW_PEN_BAT_UNKNOWN;
+	bool ble = ((packed & (1ULL << 9)) != 0ULL);
+	bool conn = ((packed & (1ULL << 8)) != 0ULL) || ble;
+	uint32_t ts = (uint32_t)((packed >> 16) & 0xFFFFFFFFULL);
+	uint32_t now_sec = (uint32_t)time(NULL);
+	if (!ble && conn && ts > 0u && now_sec > ts && (now_sec - ts) > 600u) {
+		conn = false;
+	}
+	if (out_bat) *out_bat = bat;
+	if (out_conn) *out_conn = conn;
+	if (out_ble) *out_ble = ble;
+	if (out_ts) *out_ts = ts;
+}
+
+static void
+rw_pen_write_shared_state(int bat, bool conn, bool ble, bool do_post)
+{
+	rw_pen_ensure_notify_tok();
+	uint64_t b = (bat >= 0 && bat <= 100) ? (uint64_t)bat : 0xFFULL;
+	uint64_t ts = (uint64_t)((uint32_t)time(NULL));
+	uint64_t packed = b | (conn ? (1ULL << 8) : 0ULL) | (ble ? (1ULL << 9) : 0ULL) | (ts << 16);
+	if (g_rw_pen_notify_tok >= 0) {
+		(void)notify_set_state(g_rw_pen_notify_tok, packed);
+	}
+	if (do_post) {
+		(void)notify_post(RW_PEN_NOTIFY_NAME);
+	}
+}
+
+static void
+rw_pen_show_hud_pill(int bat_pct, bool ble_connected)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		const double now_s = (double)time(NULL);
+		const bool has_bat = (bat_pct >= 0 && bat_pct <= 100);
+		const bool bat_changed = (has_bat && bat_pct != g_rw_pen_last_hud_bat);
+		const bool ble_newly_conn = (ble_connected && !g_rw_pen_last_hud_ble);
+		if ((now_s - g_rw_pen_last_hud_sec) < 15.0 && !bat_changed && !ble_newly_conn) {
+			return;
+		}
+		g_rw_pen_last_hud_sec = now_s;
+		if (has_bat) g_rw_pen_last_hud_bat = bat_pct;
+		g_rw_pen_last_hud_ble = ble_connected;
+
+		Class uiAppCls = objc_getClass("UIApplication");
+		Class uiWinCls = objc_getClass("UIWindow");
+		Class uiViewCls = objc_getClass("UIView");
+		Class uiVfxCls = objc_getClass("UIVisualEffectView");
+		Class uiBlurCls = objc_getClass("UIBlurEffect");
+		Class uiLblCls = objc_getClass("UILabel");
+		Class uiColorCls = objc_getClass("UIColor");
+		Class uiFontCls = objc_getClass("UIFont");
+		Class uiVcCls = objc_getClass("UIViewController");
+		if (!uiAppCls || !uiWinCls || !uiViewCls || !uiLblCls || !uiColorCls || !uiFontCls || !uiVcCls) {
+			return;
+		}
+		id app = ((id (*)(id, SEL))objc_msgSend)((id)uiAppCls, sel_registerName("sharedApplication"));
+		if (!app) return;
+
+		id activeScene = nil;
+		SEL sScenes = sel_registerName("connectedScenes");
+		Class winSceneCls = objc_getClass("UIWindowScene");
+		if (winSceneCls && [app respondsToSelector:sScenes]) {
+			NSSet *scenes = ((id (*)(id, SEL))objc_msgSend)(app, sScenes);
+			SEL sActState = sel_registerName("activationState");
+			for (id sc in scenes) {
+				if (![sc isKindOfClass:winSceneCls]) continue;
+				NSInteger st = [sc respondsToSelector:sActState]
+				    ? ((NSInteger (*)(id, SEL))objc_msgSend)(sc, sActState)
+				    : 0;
+				if (st == 0) { activeScene = sc; break; }
+				if (!activeScene && st == 1) activeScene = sc;
+			}
+		}
+
+		if (g_rw_pen_hud_window != nil) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(g_rw_pen_hud_window, sel_registerName("setHidden:"), YES);
+			((void (*)(id, SEL, id))objc_msgSend)(g_rw_pen_hud_window, sel_registerName("setRootViewController:"), nil);
+			g_rw_pen_hud_window = nil;
+		}
+
+		double screenW = 1024.0;
+		Class uiScreenCls = objc_getClass("UIScreen");
+		if (uiScreenCls) {
+			id mainScr = ((id (*)(id, SEL))objc_msgSend)((id)uiScreenCls, sel_registerName("mainScreen"));
+			if (mainScr && [mainScr respondsToSelector:sel_registerName("bounds")]) {
+				struct rw_cgrect sb = ((struct rw_cgrect (*)(id, SEL))objc_msgSend)(mainScr, sel_registerName("bounds"));
+				if (sb.width > 200.0) screenW = sb.width;
+			}
+		}
+		const double pillW = 256.0;
+		const double pillH = 48.0;
+		const double pillX = (screenW - pillW) * 0.5;
+		const double pillY = 24.0;
+		struct rw_cgrect winFrame = { pillX, pillY, pillW, pillH };
+		struct rw_cgrect hiddenFrame = { 0.0, -28.0, pillW, pillH };
+		struct rw_cgrect shownFrame = { 0.0, 0.0, pillW, pillH };
+
+		id win = nil;
+		if (activeScene && [uiWinCls instancesRespondToSelector:sel_registerName("initWithWindowScene:")]) {
+			id rawWin = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiWinCls, sel_registerName("alloc"));
+			win = ((rw_pen_init1_id_fn_t)objc_msgSend)(rawWin, sel_registerName("initWithWindowScene:"), activeScene);
+			if (win) {
+				((void (*)(id, SEL, struct rw_cgrect))objc_msgSend)(win, sel_registerName("setFrame:"), winFrame);
+			}
+		} else {
+			id rawWin = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiWinCls, sel_registerName("alloc"));
+			win = ((rw_pen_init_rect_fn_t)objc_msgSend)(rawWin, sel_registerName("initWithFrame:"), winFrame);
+		}
+		if (!win) return;
+
+		id clearClr = ((id (*)(id, SEL))objc_msgSend)((id)uiColorCls, sel_registerName("clearColor"));
+		((void (*)(id, SEL, double))objc_msgSend)(win, sel_registerName("setWindowLevel:"), 2000.0);
+		((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setBackgroundColor:"), clearClr);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setUserInteractionEnabled:"), NO);
+
+		id rawVc = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiVcCls, sel_registerName("alloc"));
+		id vc = ((rw_pen_init0_fn_t)objc_msgSend)(rawVc, sel_registerName("init"));
+		if (!vc) return;
+		id rootView = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("view"));
+		if (!rootView) return;
+		((void (*)(id, SEL, struct rw_cgrect))objc_msgSend)(rootView, sel_registerName("setFrame:"), shownFrame);
+		((void (*)(id, SEL, id))objc_msgSend)(rootView, sel_registerName("setBackgroundColor:"), clearClr);
+
+		id pill = nil;
+		if (uiVfxCls && uiBlurCls && [uiBlurCls respondsToSelector:sel_registerName("effectWithStyle:")]) {
+			id blur = ((id (*)(id, SEL, NSInteger))objc_msgSend)((id)uiBlurCls, sel_registerName("effectWithStyle:"), 8);
+			if (blur) {
+				id rawVfx = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiVfxCls, sel_registerName("alloc"));
+				pill = ((rw_pen_init1_id_fn_t)objc_msgSend)(rawVfx, sel_registerName("initWithEffect:"), blur);
+				if (pill) {
+					((void (*)(id, SEL, struct rw_cgrect))objc_msgSend)(pill, sel_registerName("setFrame:"), hiddenFrame);
+				}
+			}
+		}
+		if (!pill) {
+			id rawV = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiViewCls, sel_registerName("alloc"));
+			pill = ((rw_pen_init_rect_fn_t)objc_msgSend)(rawV, sel_registerName("initWithFrame:"), hiddenFrame);
+			if (pill) {
+				id bg = ((id (*)(id, SEL, double, double))objc_msgSend)(
+				    (id)uiColorCls, sel_registerName("colorWithWhite:alpha:"), 0.14, 0.92);
+				((void (*)(id, SEL, id))objc_msgSend)(pill, sel_registerName("setBackgroundColor:"), bg);
+			}
+		}
+		if (!pill) return;
+		id pillLayer = ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("layer"));
+		if (pillLayer) {
+			((void (*)(id, SEL, double))objc_msgSend)(pillLayer, sel_registerName("setCornerRadius:"), 24.0);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(pillLayer, sel_registerName("setMasksToBounds:"), YES);
+		}
+		id contentParent = [pill respondsToSelector:sel_registerName("contentView")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("contentView"))
+		    : pill;
+
+		double textLeft = 18.0;
+		Class uiImgCls = objc_getClass("UIImage");
+		Class uiImgViewCls = objc_getClass("UIImageView");
+		if (uiImgCls && uiImgViewCls && [uiImgCls respondsToSelector:sel_registerName("systemImageNamed:")]) {
+			id sym = ((id (*)(id, SEL, id))objc_msgSend)((id)uiImgCls, sel_registerName("systemImageNamed:"), @"applepencil");
+			if (!sym) {
+				sym = ((id (*)(id, SEL, id))objc_msgSend)((id)uiImgCls, sel_registerName("systemImageNamed:"), @"pencil.tip");
+			}
+			if (sym) {
+				id rawIv = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiImgViewCls, sel_registerName("alloc"));
+				struct rw_cgrect ivRect = { 16.0, 13.0, 22.0, 22.0 };
+				id iv = ((rw_pen_init_rect_fn_t)objc_msgSend)(rawIv, sel_registerName("initWithFrame:"), ivRect);
+				if (iv) {
+					((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), sym);
+					((void (*)(id, SEL, NSInteger))objc_msgSend)(iv, sel_registerName("setContentMode:"), 1);
+					if ([uiColorCls respondsToSelector:sel_registerName("labelColor")]) {
+						id tint = ((id (*)(id, SEL))objc_msgSend)((id)uiColorCls, sel_registerName("labelColor"));
+						((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setTintColor:"), tint);
+					}
+					((void (*)(id, SEL, id))objc_msgSend)(contentParent, sel_registerName("addSubview:"), iv);
+					textLeft = 44.0;
+				}
+			}
+		}
+
+		id rawTitle = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiLblCls, sel_registerName("alloc"));
+		struct rw_cgrect titleRect = { textLeft, 0.0, pillW - textLeft - 72.0, pillH };
+		id titleLbl = ((rw_pen_init_rect_fn_t)objc_msgSend)(rawTitle, sel_registerName("initWithFrame:"), titleRect);
+		if (titleLbl) {
+			((void (*)(id, SEL, id))objc_msgSend)(titleLbl, sel_registerName("setText:"), @"Xiaomi Smart Pen");
+			id fnt = ((id (*)(id, SEL, double, double))objc_msgSend)(
+			    (id)uiFontCls, sel_registerName("systemFontOfSize:weight:"), 13.0, 0.23);
+			if (fnt) ((void (*)(id, SEL, id))objc_msgSend)(titleLbl, sel_registerName("setFont:"), fnt);
+			if ([uiColorCls respondsToSelector:sel_registerName("labelColor")]) {
+				id lc = ((id (*)(id, SEL))objc_msgSend)((id)uiColorCls, sel_registerName("labelColor"));
+				((void (*)(id, SEL, id))objc_msgSend)(titleLbl, sel_registerName("setTextColor:"), lc);
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(contentParent, sel_registerName("addSubview:"), titleLbl);
+		}
+
+		id rawBat = ((rw_objc_alloc_fn_t)objc_msgSend)((id)uiLblCls, sel_registerName("alloc"));
+		struct rw_cgrect batRect = { pillW - 70.0, 11.0, 56.0, 26.0 };
+		id batLbl = ((rw_pen_init_rect_fn_t)objc_msgSend)(rawBat, sel_registerName("initWithFrame:"), batRect);
+		if (batLbl) {
+			NSString *badgeText = has_bat
+			    ? [NSString stringWithFormat:@"%d%%", bat_pct]
+			    : @"\u5df2\u8fde\u63a5";
+			((void (*)(id, SEL, id))objc_msgSend)(batLbl, sel_registerName("setText:"), badgeText);
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(batLbl, sel_registerName("setTextAlignment:"), 1);
+			id fnt = ((id (*)(id, SEL, double, double))objc_msgSend)(
+			    (id)uiFontCls, sel_registerName("systemFontOfSize:weight:"), 12.0, 0.30);
+			if (fnt) ((void (*)(id, SEL, id))objc_msgSend)(batLbl, sel_registerName("setFont:"), fnt);
+			SEL clrSel = (!has_bat || bat_pct > 20) ? sel_registerName("systemGreenColor")
+			    : (bat_pct > 10 ? sel_registerName("systemOrangeColor") : sel_registerName("systemRedColor"));
+			if ([uiColorCls respondsToSelector:clrSel]) {
+				id bc = ((id (*)(id, SEL))objc_msgSend)((id)uiColorCls, clrSel);
+				((void (*)(id, SEL, id))objc_msgSend)(batLbl, sel_registerName("setTextColor:"), bc);
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(contentParent, sel_registerName("addSubview:"), batLbl);
+		}
+
+		((void (*)(id, SEL, id))objc_msgSend)(rootView, sel_registerName("addSubview:"), pill);
+		((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setAlpha:"), 0.0);
+		((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setRootViewController:"), vc);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
+		g_rw_pen_hud_window = win;
+
+		SEL sAnim = sel_registerName("animateWithDuration:animations:completion:");
+		if ([uiViewCls respondsToSelector:sAnim]) {
+			void (^slideIn)(void) = ^{
+				((void (*)(id, SEL, struct rw_cgrect))objc_msgSend)(pill, sel_registerName("setFrame:"), shownFrame);
+				((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setAlpha:"), 1.0);
+			};
+			((void (*)(id, SEL, double, void (^)(void), void (^)(BOOL)))objc_msgSend)(
+			    (id)uiViewCls, sAnim, 0.28, slideIn, nil);
+		} else {
+			((void (*)(id, SEL, struct rw_cgrect))objc_msgSend)(pill, sel_registerName("setFrame:"), shownFrame);
+			((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setAlpha:"), 1.0);
+		}
+
+		id capturedWin = win;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+			if (g_rw_pen_hud_window != capturedWin) return;
+			if ([uiViewCls respondsToSelector:sAnim]) {
+				void (^slideOut)(void) = ^{
+					((void (*)(id, SEL, struct rw_cgrect))objc_msgSend)(pill, sel_registerName("setFrame:"), hiddenFrame);
+					((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setAlpha:"), 0.0);
+				};
+				void (^cleanup)(BOOL) = ^(BOOL finished) {
+					(void)finished;
+					if (g_rw_pen_hud_window == capturedWin) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(capturedWin, sel_registerName("setHidden:"), YES);
+						((void (*)(id, SEL, id))objc_msgSend)(capturedWin, sel_registerName("setRootViewController:"), nil);
+						g_rw_pen_hud_window = nil;
+					}
+				};
+				((void (*)(id, SEL, double, void (^)(void), void (^)(BOOL)))objc_msgSend)(
+				    (id)uiViewCls, sAnim, 0.25, slideOut, cleanup);
+			} else {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(capturedWin, sel_registerName("setHidden:"), YES);
+				((void (*)(id, SEL, id))objc_msgSend)(capturedWin, sel_registerName("setRootViewController:"), nil);
+				g_rw_pen_hud_window = nil;
+			}
+		});
+	});
+}
+
+static id
+rw_pen_build_or_update_bc_device(int bat_pct, bool connected)
+{
+	Class bcDevCls = objc_getClass("BCBatteryDevice");
+	if (!bcDevCls) return nil;
+	if (!g_rw_pen_bc_device) {
+		SEL sFactory = sel_registerName("batteryDeviceWithIdentifier:vendor:productIdentifier:parts:matchIdentifier:");
+		if ([bcDevCls respondsToSelector:sFactory]) {
+			g_rw_pen_bc_device = ((id (*)(id, SEL, id, NSInteger, NSInteger, NSUInteger, id))objc_msgSend)(
+			    (id)bcDevCls, sFactory, @"org.unixnu.liuqin.xiaomi-smart-pen", 1, 0x0277, 0u, @"XiaomiSmartPen");
+		}
+		if (!g_rw_pen_bc_device) {
+			id raw = ((rw_objc_alloc_fn_t)objc_msgSend)((id)bcDevCls, sel_registerName("alloc"));
+			g_rw_pen_bc_device = ((rw_pen_init0_fn_t)objc_msgSend)(raw, sel_registerName("init"));
+		}
+	}
+	id dev = g_rw_pen_bc_device;
+	if (!dev) return nil;
+	if ([dev respondsToSelector:sel_registerName("setName:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(dev, sel_registerName("setName:"), @"Xiaomi Smart Pen");
+	}
+	if ([dev respondsToSelector:sel_registerName("setConnected:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, sel_registerName("setConnected:"), connected ? YES : NO);
+	}
+	if ([dev respondsToSelector:sel_registerName("setInternal:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, sel_registerName("setInternal:"), NO);
+	}
+	if ([dev respondsToSelector:sel_registerName("setPowerSource:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(dev, sel_registerName("setPowerSource:"), YES);
+	}
+	if ([dev respondsToSelector:sel_registerName("setTransportType:")]) {
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, sel_registerName("setTransportType:"), 3);
+	}
+	if ([dev respondsToSelector:sel_registerName("setAccessoryCategory:")]) {
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(dev, sel_registerName("setAccessoryCategory:"), 5u);
+	}
+	if (bat_pct >= 0 && bat_pct <= 100 && [dev respondsToSelector:sel_registerName("setPercentCharge:")]) {
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, sel_registerName("setPercentCharge:"), (NSInteger)bat_pct);
+	}
+	return dev;
+}
+
+static void
+rw_pen_install_battery_center_hooks(void)
+{
+	if (__atomic_load_n(&g_rw_pen_sb_bc_hooked, __ATOMIC_ACQUIRE) != 0) return;
+	Class ctrlCls = objc_getClass("BCBatteryDeviceController");
+	if (!ctrlCls) {
+		(void)dlopen("/System/Library/PrivateFrameworks/BatteryCenter.framework/BatteryCenter", RTLD_LAZY);
+		ctrlCls = objc_getClass("BCBatteryDeviceController");
+	}
+	if (!ctrlCls) return;
+	SEL sConn = sel_registerName("connectedDevices");
+	Method mConn = class_getInstanceMethod(ctrlCls, sConn);
+	if (!mConn) return;
+	static id (*origConn)(id, SEL) = NULL;
+	origConn = (id (*)(id, SEL))method_getImplementation(mConn);
+	method_setImplementation(mConn, imp_implementationWithBlock(^id(id selfObj) {
+		NSArray *orig = origConn ? origConn(selfObj, sConn) : nil;
+		int bat = RW_PEN_BAT_UNKNOWN;
+		bool conn = false;
+		bool ble = false;
+		rw_pen_read_shared_state(&bat, &conn, &ble, NULL);
+		if (!conn && !g_rw_pen_connected) return orig;
+		const int effBat = (bat <= 100) ? bat : g_rw_pen_bat;
+		if (effBat > 100) return orig;
+		for (id d in orig) {
+			if ([d respondsToSelector:sel_registerName("name")]) {
+				NSString *dn = ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("name"));
+				if (rw_pen_name_matches(dn)) return orig;
+			}
+		}
+		id syn = rw_pen_build_or_update_bc_device(effBat, true);
+		if (!syn) return orig;
+		NSMutableArray *out = orig ? [orig mutableCopy] : [NSMutableArray array];
+		[out addObject:syn];
+		return [out copy];
+	}));
+	__atomic_store_n(&g_rw_pen_sb_bc_hooked, 1, __ATOMIC_RELEASE);
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen: installed BCBatteryDeviceController connectedDevices hook");
+}
+
+static void
+rw_pen_ble_trigger_scan(double seconds)
+{
+	if (!g_rw_pen_ble_queue || !g_rw_pen_ble_central) return;
+	dispatch_async(g_rw_pen_ble_queue, ^{
+		id cm = g_rw_pen_ble_central;
+		if (!cm) return;
+		SEL sState = sel_registerName("state");
+		NSInteger st = [cm respondsToSelector:sState]
+		    ? ((NSInteger (*)(id, SEL))objc_msgSend)(cm, sState) : 0;
+		if (st != 5) return; /* CBManagerStatePoweredOn == 5 */
+		if (g_rw_pen_ble_peripheral != nil) {
+			NSInteger pst = [g_rw_pen_ble_peripheral respondsToSelector:sState]
+			    ? ((NSInteger (*)(id, SEL))objc_msgSend)(g_rw_pen_ble_peripheral, sState) : 0;
+			if (pst == 2) return; /* CBPeripheralStateConnected == 2 */
+		}
+		Class uuidCls = objc_getClass("CBUUID");
+		if (uuidCls && [cm respondsToSelector:sel_registerName("retrieveConnectedPeripheralsWithServices:")]) {
+			id uBat = ((id (*)(id, SEL, id))objc_msgSend)((id)uuidCls, sel_registerName("UUIDWithString:"), @"180F");
+			id uHid = ((id (*)(id, SEL, id))objc_msgSend)((id)uuidCls, sel_registerName("UUIDWithString:"), @"1812");
+			NSMutableArray *svcs = [NSMutableArray array];
+			if (uBat) [svcs addObject:uBat];
+			if (uHid) [svcs addObject:uHid];
+			NSArray *found = ((id (*)(id, SEL, id))objc_msgSend)(
+			    cm, sel_registerName("retrieveConnectedPeripheralsWithServices:"), svcs);
+			for (id p in found) {
+				NSString *pname = [p respondsToSelector:sel_registerName("name")]
+				    ? ((id (*)(id, SEL))objc_msgSend)(p, sel_registerName("name")) : nil;
+				if (rw_pen_name_matches(pname)) {
+					g_rw_pen_ble_peripheral = p;
+					os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: retrieved connected pen %{public}@", pname);
+					((void (*)(id, SEL, id, id))objc_msgSend)(
+					    cm, sel_registerName("connectPeripheral:options:"), p, nil);
+					return;
+				}
+			}
+		}
+		if (g_rw_pen_ble_scanning) return;
+		g_rw_pen_ble_scanning = true;
+		((void (*)(id, SEL, id, id))objc_msgSend)(
+		    cm, sel_registerName("scanForPeripheralsWithServices:options:"), nil, nil);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), g_rw_pen_ble_queue, ^{
+			if (g_rw_pen_ble_scanning && g_rw_pen_ble_central) {
+				g_rw_pen_ble_scanning = false;
+				((void (*)(id, SEL))objc_msgSend)(g_rw_pen_ble_central, sel_registerName("stopScan"));
+			}
+		});
+	});
+}
+
+static void
+rw_pen_ble_did_update_state(id selfObj, SEL _cmd, id central)
+{
+	(void)selfObj;
+	(void)_cmd;
+	NSInteger st = [central respondsToSelector:sel_registerName("state")]
+	    ? ((NSInteger (*)(id, SEL))objc_msgSend)(central, sel_registerName("state")) : 0;
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: central state=%ld", (long)st);
+	if (st == 5) {
+		rw_pen_ble_trigger_scan(10.0);
+	}
+}
+
+static void
+rw_pen_ble_did_discover(id selfObj, SEL _cmd, id central, id peripheral, NSDictionary *adv, NSNumber *rssi)
+{
+	(void)selfObj;
+	(void)_cmd;
+	(void)rssi;
+	NSString *pname = [peripheral respondsToSelector:sel_registerName("name")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(peripheral, sel_registerName("name")) : nil;
+	NSString *localName = [adv objectForKey:@"kCBAdvDataLocalName"];
+	if (!rw_pen_name_matches(pname) && !rw_pen_name_matches(localName)) return;
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: discovered pen name=%{public}@ adv=%{public}@",
+	             pname ?: @"(nil)", localName ?: @"(nil)");
+	g_rw_pen_ble_peripheral = peripheral;
+	if (g_rw_pen_ble_scanning) {
+		g_rw_pen_ble_scanning = false;
+		((void (*)(id, SEL))objc_msgSend)(central, sel_registerName("stopScan"));
+	}
+	((void (*)(id, SEL, id, id))objc_msgSend)(
+	    central, sel_registerName("connectPeripheral:options:"), peripheral, nil);
+}
+
+static void
+rw_pen_ble_did_connect(id selfObj, SEL _cmd, id central, id peripheral)
+{
+	(void)_cmd;
+	(void)central;
+	NSString *pname = [peripheral respondsToSelector:sel_registerName("name")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(peripheral, sel_registerName("name")) : @"Xiaomi Smart Pen";
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: connected %{public}@", pname);
+	g_rw_pen_connected = true;
+	g_rw_pen_ble_connected = true;
+	rw_pen_write_shared_state(g_rw_pen_bat, true, true, true);
+	rw_pen_show_hud_pill(g_rw_pen_bat, true);
+	((void (*)(id, SEL, id))objc_msgSend)(peripheral, sel_registerName("setDelegate:"), selfObj);
+	((void (*)(id, SEL, id))objc_msgSend)(peripheral, sel_registerName("discoverServices:"), nil);
+}
+
+static void
+rw_pen_ble_did_disconnect(id selfObj, SEL _cmd, id central, id peripheral, NSError *error)
+{
+	(void)selfObj;
+	(void)_cmd;
+	(void)central;
+	(void)peripheral;
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: disconnected err=%{public}@", error ? error.localizedDescription : @"none");
+	g_rw_pen_ble_connected = false;
+	uint32_t ts = 0u;
+	rw_pen_read_shared_state(NULL, NULL, NULL, &ts);
+	uint32_t now_s = (uint32_t)time(NULL);
+	bool still_active = (ts > 0u && now_s >= ts && (now_s - ts) < 60u);
+	g_rw_pen_connected = still_active;
+	rw_pen_write_shared_state(g_rw_pen_bat, still_active, false, true);
+}
+
+static void
+rw_pen_ble_did_discover_services(id selfObj, SEL _cmd, id peripheral, NSError *error)
+{
+	(void)selfObj;
+	(void)_cmd;
+	if (error) {
+		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: discoverServices err=%{public}@", error.localizedDescription);
+		return;
+	}
+	NSArray *svcs = [peripheral respondsToSelector:sel_registerName("services")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(peripheral, sel_registerName("services")) : nil;
+	for (id svc in svcs) {
+		id u = [svc respondsToSelector:sel_registerName("UUID")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(svc, sel_registerName("UUID")) : nil;
+		NSString *us = (u && [u respondsToSelector:sel_registerName("UUIDString")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(u, sel_registerName("UUIDString")) : @"?";
+		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: service=%{public}@", us);
+		((void (*)(id, SEL, id, id))objc_msgSend)(
+		    peripheral, sel_registerName("discoverCharacteristics:forService:"), nil, svc);
+	}
+}
+
+static void
+rw_pen_ble_did_discover_chars(id selfObj, SEL _cmd, id peripheral, id service, NSError *error)
+{
+	(void)selfObj;
+	(void)_cmd;
+	if (error) {
+		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: discoverChars err=%{public}@", error.localizedDescription);
+		return;
+	}
+	id su = [service respondsToSelector:sel_registerName("UUID")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(service, sel_registerName("UUID")) : nil;
+	NSString *sus = (su && [su respondsToSelector:sel_registerName("UUIDString")])
+	    ? ((id (*)(id, SEL))objc_msgSend)(su, sel_registerName("UUIDString")) : @"?";
+	NSArray *chars = [service respondsToSelector:sel_registerName("characteristics")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(service, sel_registerName("characteristics")) : nil;
+	for (id ch in chars) {
+		id cu = [ch respondsToSelector:sel_registerName("UUID")]
+		    ? ((id (*)(id, SEL))objc_msgSend)(ch, sel_registerName("UUID")) : nil;
+		NSString *cus = (cu && [cu respondsToSelector:sel_registerName("UUIDString")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(cu, sel_registerName("UUIDString")) : @"?";
+		NSUInteger props = [ch respondsToSelector:sel_registerName("properties")]
+		    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(ch, sel_registerName("properties")) : 0u;
+		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: svc=%{public}@ char=%{public}@ props=0x%lx",
+		             sus, cus, (unsigned long)props);
+		if ([[cus uppercaseString] isEqualToString:@"2A19"]) {
+			((void (*)(id, SEL, id))objc_msgSend)(peripheral, sel_registerName("readValueForCharacteristic:"), ch);
+			if ((props & 0x10u) != 0u) {
+				((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+				    peripheral, sel_registerName("setNotifyValue:forCharacteristic:"), YES, ch);
+			}
+		}
+	}
+}
+
+static void
+rw_pen_ble_did_update_val(id selfObj, SEL _cmd, id peripheral, id ch, NSError *error)
+{
+	(void)selfObj;
+	(void)_cmd;
+	(void)peripheral;
+	if (error) return;
+	id cu = [ch respondsToSelector:sel_registerName("UUID")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(ch, sel_registerName("UUID")) : nil;
+	NSString *cus = (cu && [cu respondsToSelector:sel_registerName("UUIDString")])
+	    ? ((id (*)(id, SEL))objc_msgSend)(cu, sel_registerName("UUIDString")) : @"?";
+	NSData *val = [ch respondsToSelector:sel_registerName("value")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(ch, sel_registerName("value")) : nil;
+	if ([[cus uppercaseString] isEqualToString:@"2A19"] && val && val.length >= 1) {
+		const uint8_t *b = (const uint8_t *)val.bytes;
+		int pct = (int)b[0];
+		if (pct > 100) pct = 100;
+		g_rw_pen_bat = pct;
+		g_rw_pen_connected = true;
+		g_rw_pen_ble_connected = true;
+		rw_pen_write_shared_state(pct, true, true, true);
+		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: battery 2A19=%d%%", pct);
+		rw_pen_show_hud_pill(pct, true);
+	}
+}
+
+static void
+rw_pen_start_ble_central(void)
+{
+	g_rw_pen_ble_queue = dispatch_queue_create("org.unixnu.liuqin.pen.ble", DISPATCH_QUEUE_SERIAL);
+	(void)dlopen("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth", RTLD_LAZY);
+	Class cmCls = objc_getClass("CBCentralManager");
+	if (!cmCls) {
+		os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: CBCentralManager unavailable");
+		return;
+	}
+	Class delCls = objc_getClass("LiuqinPenBLEDelegate");
+	if (!delCls) {
+		delCls = objc_allocateClassPair([NSObject class], "LiuqinPenBLEDelegate", 0);
+		if (!delCls) return;
+		(void)class_addMethod(delCls, sel_registerName("centralManagerDidUpdateState:"),
+		                      (IMP)rw_pen_ble_did_update_state, "v@:@");
+		(void)class_addMethod(delCls, sel_registerName("centralManager:didDiscoverPeripheral:advertisementData:RSSI:"),
+		                      (IMP)rw_pen_ble_did_discover, "v@:@@@@");
+		(void)class_addMethod(delCls, sel_registerName("centralManager:didConnectPeripheral:"),
+		                      (IMP)rw_pen_ble_did_connect, "v@:@@");
+		(void)class_addMethod(delCls, sel_registerName("centralManager:didDisconnectPeripheral:error:"),
+		                      (IMP)rw_pen_ble_did_disconnect, "v@:@@@");
+		(void)class_addMethod(delCls, sel_registerName("peripheral:didDiscoverServices:"),
+		                      (IMP)rw_pen_ble_did_discover_services, "v@:@@");
+		(void)class_addMethod(delCls, sel_registerName("peripheral:didDiscoverCharacteristicsForService:error:"),
+		                      (IMP)rw_pen_ble_did_discover_chars, "v@:@@@");
+		(void)class_addMethod(delCls, sel_registerName("peripheral:didUpdateValueForCharacteristic:error:"),
+		                      (IMP)rw_pen_ble_did_update_val, "v@:@@@");
+		objc_registerClassPair(delCls);
+	}
+	id rawDel = ((rw_objc_alloc_fn_t)objc_msgSend)((id)delCls, sel_registerName("alloc"));
+	g_rw_pen_ble_delegate = ((rw_pen_init0_fn_t)objc_msgSend)(rawDel, sel_registerName("init"));
+	SEL sInit = sel_registerName("initWithDelegate:queue:options:");
+	if (!g_rw_pen_ble_delegate || ![cmCls instancesRespondToSelector:sInit]) return;
+	id rawCm = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cmCls, sel_registerName("alloc"));
+	NSDictionary *opts = @{ @"kCBInitOptionShowPowerAlert": @NO };
+	g_rw_pen_ble_central = ((rw_pen_init3_fn_t)objc_msgSend)(rawCm, sInit, g_rw_pen_ble_delegate, g_rw_pen_ble_queue, opts);
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen-ble: CBCentralManager started=%d", g_rw_pen_ble_central != nil ? 1 : 0);
+
+	static dispatch_source_t s_rescan_timer = nil;
+	s_rescan_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_rw_pen_ble_queue);
+	if (s_rescan_timer) {
+		dispatch_source_set_timer(s_rescan_timer,
+		    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60.0 * NSEC_PER_SEC)),
+		    (uint64_t)(60.0 * NSEC_PER_SEC),
+		    (uint64_t)(5.0 * NSEC_PER_SEC));
+		dispatch_source_set_event_handler(s_rescan_timer, ^{
+			if (!g_rw_pen_ble_connected) {
+				rw_pen_ble_trigger_scan(10.0);
+			}
+		});
+		dispatch_resume(s_rescan_timer);
+	}
+}
+
+static void
+install_springboard_pen_hooks(void)
+{
+	rw_pen_install_battery_center_hooks();
+	static int sb_notify_tok = -1;
+	dispatch_queue_t q = dispatch_queue_create("org.unixnu.liuqin.pen.sb", DISPATCH_QUEUE_SERIAL);
+	(void)notify_register_dispatch(RW_PEN_NOTIFY_NAME, &sb_notify_tok, q, ^(int tok) {
+		(void)tok;
+		int bat = RW_PEN_BAT_UNKNOWN;
+		bool conn = false;
+		bool ble = false;
+		rw_pen_read_shared_state(&bat, &conn, &ble, NULL);
+		if (bat <= 100) g_rw_pen_bat = bat;
+		if (conn) g_rw_pen_connected = true;
+		if (conn && !g_rw_pen_ble_connected) {
+			rw_pen_ble_trigger_scan(10.0);
+		}
+		if (conn) {
+			rw_pen_show_hud_pill(g_rw_pen_bat, g_rw_pen_ble_connected || ble);
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), q, ^{
+		rw_pen_install_battery_center_hooks();
+		rw_pen_start_ble_central();
+	});
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen: SpringBoard Xiaomi Smart Pen bridge armed");
+}
+
+static void
+rw_pen_install_preferences_bt_hooks(void)
+{
+	if (__atomic_load_n(&g_rw_pen_pref_bt_hooked, __ATOMIC_ACQUIRE) != 0) return;
+	Class btDevCls = objc_getClass("BluetoothDevice");
+	if (!btDevCls) return;
+	SEL sSup = sel_registerName("supportsBatteryLevel");
+	SEL sBat = sel_registerName("batteryLevel");
+	SEL sCon = sel_registerName("connected");
+	SEL sName = sel_registerName("name");
+	Method mSup = class_getInstanceMethod(btDevCls, sSup);
+	Method mBat = class_getInstanceMethod(btDevCls, sBat);
+	Method mCon = class_getInstanceMethod(btDevCls, sCon);
+	if (mSup) {
+		static BOOL (*origSup)(id, SEL) = NULL;
+		origSup = (BOOL (*)(id, SEL))method_getImplementation(mSup);
+		method_setImplementation(mSup, imp_implementationWithBlock(^BOOL(id selfObj) {
+			BOOL orig = origSup ? origSup(selfObj, sSup) : NO;
+			if (orig) return YES;
+			if ([selfObj respondsToSelector:sName]) {
+				NSString *dn = ((id (*)(id, SEL))objc_msgSend)(selfObj, sName);
+				if (rw_pen_name_matches(dn)) {
+					int bat = RW_PEN_BAT_UNKNOWN;
+					rw_pen_read_shared_state(&bat, NULL, NULL, NULL);
+					if (bat <= 100) return YES;
+				}
+			}
+			return NO;
+		}));
+	}
+	if (mBat) {
+		static int (*origBat)(id, SEL) = NULL;
+		origBat = (int (*)(id, SEL))method_getImplementation(mBat);
+		method_setImplementation(mBat, imp_implementationWithBlock(^int(id selfObj) {
+			int orig = origBat ? origBat(selfObj, sBat) : -1;
+			if (orig >= 0 && orig <= 100) return orig;
+			if ([selfObj respondsToSelector:sName]) {
+				NSString *dn = ((id (*)(id, SEL))objc_msgSend)(selfObj, sName);
+				if (rw_pen_name_matches(dn)) {
+					int bat = RW_PEN_BAT_UNKNOWN;
+					rw_pen_read_shared_state(&bat, NULL, NULL, NULL);
+					if (bat <= 100) return bat;
+				}
+			}
+			return orig;
+		}));
+	}
+	if (mCon) {
+		static BOOL (*origCon)(id, SEL) = NULL;
+		origCon = (BOOL (*)(id, SEL))method_getImplementation(mCon);
+		method_setImplementation(mCon, imp_implementationWithBlock(^BOOL(id selfObj) {
+			BOOL orig = origCon ? origCon(selfObj, sCon) : NO;
+			if (orig) return YES;
+			if ([selfObj respondsToSelector:sName]) {
+				NSString *dn = ((id (*)(id, SEL))objc_msgSend)(selfObj, sName);
+				if (rw_pen_name_matches(dn)) {
+					bool conn = false;
+					rw_pen_read_shared_state(NULL, &conn, NULL, NULL);
+					if (conn) return YES;
+				}
+			}
+			return NO;
+		}));
+	}
+	__atomic_store_n(&g_rw_pen_pref_bt_hooked, 1, __ATOMIC_RELEASE);
+	os_log_error(OS_LOG_DEFAULT, "liuqin-pen: installed Preferences BluetoothDevice hooks");
+}
+
+static void
+rw_pen_pref_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_rw_pen_pref_in_add_img, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&g_rw_pen_pref_bt_hooked, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_rw_pen_pref_rehook_armed, 1, __ATOMIC_ACQ_REL) == 0) {
+		dispatch_async(rw_rehook_queue(), ^{
+			__atomic_store_n(&g_rw_pen_pref_rehook_armed, 0, __ATOMIC_RELEASE);
+			if (__atomic_load_n(&g_rw_pen_pref_bt_hooked, __ATOMIC_ACQUIRE) == 0) {
+				rw_pen_install_preferences_bt_hooks();
+			}
+		});
+	}
+}
+
 __attribute__((constructor))
 static void
 unixnu_apple_auth_store_init(void)
@@ -20832,7 +21609,12 @@ unixnu_apple_auth_store_init(void)
 	}
 	g_is_apsd = rw_proc_is_apsd_only(g_proc);
 	g_is_nehelper = (strcmp(g_proc, "nehelper") == 0);
+	g_is_springboard = (strcmp(g_proc, "SpringBoard") == 0);
 	g_wants_vfx = false;
+	if (g_is_springboard) {
+		install_springboard_pen_hooks();
+		return;
+	}
 	if (g_is_spaceattributiond) {
 		install_spaceattributiond_hooks();
 		if (__atomic_load_n(&g_sa_hook_installed, __ATOMIC_ACQUIRE) == 0) {
@@ -20927,6 +21709,13 @@ unixnu_apple_auth_store_init(void)
 		g_needs_kc_compat = true;
 		install_akd_kc_hooks();
 		rw_install_all_objc_hooks();
+		rw_pen_install_preferences_bt_hooks();
+		if (__atomic_load_n(&g_rw_pen_pref_bt_hooked, __ATOMIC_ACQUIRE) == 0) {
+			(void)rw_rehook_queue();
+			__atomic_store_n(&g_rw_pen_pref_in_add_img, 1, __ATOMIC_RELEASE);
+			_dyld_register_func_for_add_image(rw_pen_pref_image_added);
+			__atomic_store_n(&g_rw_pen_pref_in_add_img, 0, __ATOMIC_RELEASE);
+		}
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("unixnu_auth[Preferences]: loaded (aa_anisette_only=1 hooks=%s)\n", hooks_buf);

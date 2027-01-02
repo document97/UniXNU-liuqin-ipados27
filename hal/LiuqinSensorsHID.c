@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/log.h>
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 #include "../package/LiuqinSensorsAbi.h"
 #include "LiuqinRotateAir.h"
@@ -1401,6 +1403,23 @@ push_pen_diag(void)
     (void)sysctlbyname(LIUQIN_SLPI_PEN_DIAG_SYSCTL, NULL, NULL, &g_pen_diag, sizeof(g_pen_diag));
 }
 
+static struct virt_service *g_stylus_virt = NULL;
+
+static void
+stylus_update_battery_property(uint32_t bat_pct)
+{
+    struct virt_service *s = g_stylus_virt;
+    if (!s || bat_pct > 100u) return;
+    CFNumberRef num = cf_int((int)bat_pct);
+    if (!num) return;
+    pthread_mutex_lock(&s->lock);
+    if (s->properties) {
+        CFDictionarySetValue(s->properties, CFSTR("BatteryPercent"), num);
+    }
+    pthread_mutex_unlock(&s->lock);
+    CFRelease(num);
+}
+
 static IOHIDServiceClientRef
 make_stylus_service(IOHIDEventSystemClientRef client)
 {
@@ -1409,7 +1428,7 @@ make_stylus_service(IOHIDEventSystemClientRef client)
         NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFMutableDictionaryRef pair = CFDictionaryCreateMutable(
         NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFStringRef name = CFStringCreateWithCString(NULL, "Liuqin Stylus", kCFStringEncodingUTF8);
+    CFStringRef name = CFStringCreateWithCString(NULL, "Xiaomi Smart Pen", kCFStringEncodingUTF8);
     CFNumberRef page_num = cf_int(HID_PAGE_DIGITIZER);
     CFNumberRef usage_num = cf_int(HID_USAGE_STYLUS);
     CFNumberRef zero = cf_int(0);
@@ -1463,18 +1482,20 @@ make_stylus_service(IOHIDEventSystemClientRef client)
     if (max_hover_num) CFDictionarySetValue(properties, CFSTR("MaxHoverHeight"), max_hover_num);
     if (surf_dims && surf_w && surf_h) CFDictionarySetValue(properties, CFSTR("SurfaceDimensions"), surf_dims);
     CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
-    CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("Liuqin"));
+    CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("Xiaomi"));
     CFDictionarySetValue(properties, CFSTR("Product"), name);
+    CFDictionarySetValue(properties, CFSTR("AccessoryCategory"), CFSTR("Pencil"));
     CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
     CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
 
-    made->label = "Liuqin Stylus";
+    made->label = "Xiaomi Smart Pen";
     pthread_mutex_init(&made->lock, NULL);
     made->is_orient = false;
     made->is_stylus = true;
     made->log_budget = 25;
     made->copy_log_budget = 40;
     made->properties = properties;
+    g_stylus_virt = made;
     if (max_pressure_num) CFRelease(max_pressure_num);
     if (max_hover_num) CFRelease(max_hover_num);
     if (surf_w) CFRelease(surf_w);
@@ -1714,6 +1735,11 @@ pen_thread(void *ctx)
     double last_move_ms = 0.0;
     double last_tap_ms = -1000.0;
     double last_squeeze_ms = -1000.0;
+    double last_active_ms = -60000.0;
+    double last_notify_ms = -60000.0;
+    uint32_t last_bat = LIUQIN_PEN_BAT_UNKNOWN;
+    int pen_notify_tok = -1;
+    (void)notify_register_check(LIUQIN_PEN_NOTIFY_NAME, &pen_notify_tok);
     bool squeeze_active = false;
     struct liuqin_pen_sample prev;
     memset(&prev, 0, sizeof(prev));
@@ -1759,6 +1785,31 @@ pen_thread(void *ctx)
                 continue;
             }
             last_seq = cur->seq;
+            if (cur->range != 0u) {
+                const uint32_t cur_bat = ((uint32_t)cur->flags >> LIUQIN_PEN_FLAGS_BAT_SHIFT) & LIUQIN_PEN_FLAGS_BAT_MASK;
+                const bool woke = (now_ms - last_active_ms) > 20000.0;
+                const bool bat_changed = (cur_bat <= 100u && cur_bat != last_bat);
+                if (bat_changed) {
+                    last_bat = cur_bat;
+                    stylus_update_battery_property(cur_bat);
+                    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] NT36532 battery=%u%%", cur_bat);
+                }
+                last_active_ms = now_ms;
+                if ((woke || bat_changed) && (now_ms - last_notify_ms) > 1000.0) {
+                    last_notify_ms = now_ms;
+                    if (pen_notify_tok >= 0) {
+                        uint64_t existing = 0ULL;
+                        (void)notify_get_state(pen_notify_tok, &existing);
+                        const uint64_t ble_conn = (existing & (1ULL << 9));
+                        const uint64_t existing_bat = existing & 0xFFULL;
+                        uint64_t out_bat = (cur_bat <= 100u) ? (uint64_t)cur_bat : (ble_conn ? existing_bat : 0xFFULL);
+                        uint64_t ts_sec = (uint64_t)((uint32_t)time(NULL));
+                        uint64_t packed = (out_bat & 0xFFULL) | (1ULL << 8) | ble_conn | (ts_sec << 16);
+                        (void)notify_set_state(pen_notify_tok, packed);
+                    }
+                    (void)notify_post(LIUQIN_PEN_NOTIFY_NAME);
+                }
+            }
             const bool transition = !have_prev ||
                 cur->range != prev.range ||
                 cur->touch != prev.touch ||
